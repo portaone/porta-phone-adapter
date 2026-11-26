@@ -14,6 +14,8 @@ from .types import (
 #: Hours of call history the adapter looks back over when the client asks for none.
 #: 24 matches what PortaBilling's own admin and self-care portals send by default.
 DEFAULT_CALL_HISTORY_WINDOW_HOURS = 24
+#: Seconds an office hierarchy - which customers make it up - is reused by default.
+DEFAULT_OFFICE_HIERARCHY_CACHE_TTL = 600
 #: A century, as a sanity bound on the configured window. Well before this the window
 #: already reaches past the 1970 floor the adapter clamps to, so nothing is lost by
 #: refusing to go further - and it keeps the timedelta built from this value nowhere
@@ -106,6 +108,13 @@ class PortaSwitchSettings(BaseSettings):
     # the time one full read takes, or the entry expires as soon as it lands and
     # the switch is queried continuously.
     CONTACTS_CACHE_TTL: int = 0
+    # Seconds an office hierarchy - which customers make it up - is reused (WT-2117).
+    # Reading it costs two requests on every contacts request, and branches are added
+    # or moved rarely: a change shows up in the contacts this much later at most, so
+    # lower it for a customer whose offices are being rearranged. Used only with the
+    # account-list cache on (CONTACTS_CACHE_TTL above 0). 0 reads the hierarchy on
+    # every request.
+    OFFICE_HIERARCHY_CACHE_TTL: int = DEFAULT_OFFICE_HIERARCHY_CACHE_TTL
     CONTACTS_CUSTOM: Union[List[dict], str] = []
     # Default look-back window (hours) for the call history when the client asks for
     # it without a date range (WT-1932). PortaBilling partitions CDR_ACCOUNTS by week
@@ -187,6 +196,20 @@ class PortaSwitchSettings(BaseSettings):
         except (TypeError, ValueError):
             return 0
         return iv if iv > 0 else 0
+
+    @field_validator("OFFICE_HIERARCHY_CACHE_TTL", mode='before')
+    @classmethod
+    def decode_office_hierarchy_cache_ttl(cls, v: Union[str, int, None]) -> int:
+        # 0 is meaningful here - it means "read the hierarchy on every request" - so
+        # blank/invalid/negative collapse to the default rather than to 0: the chart
+        # renders an unset value as "", and that must not switch the reuse off.
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return DEFAULT_OFFICE_HIERARCHY_CACHE_TTL
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            return DEFAULT_OFFICE_HIERARCHY_CACHE_TTL
+        return iv if iv >= 0 else DEFAULT_OFFICE_HIERARCHY_CACHE_TTL
 
     @field_validator("CALL_HISTORY_DEFAULT_WINDOW_HOURS", mode='before')
     @classmethod

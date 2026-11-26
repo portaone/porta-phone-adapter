@@ -1,9 +1,11 @@
-"""Reading a customer's accounts without `get_total` (WT-2117).
+"""Contacts of an office hierarchy (WT-2117).
 
-On MySQL `get_total=1` makes PortaBilling count the accounts of the whole installation on
-every call, and a hierarchy of hundreds of one-account offices paid that once per office.
-These tests pin that the accounts are still read whole at every size, while the count is
-asked for only after a full page.
+A customer of hundreds of one-account offices made every contacts refresh cost one
+Account/get_account_list per office. These tests pin the changes that make it cheaper
+without changing what the contacts are:
+
+- reading a customer's accounts without `get_total` unless a page comes back full;
+- caching which offices make up a hierarchy.
 """
 import asyncio
 import os
@@ -20,9 +22,11 @@ os.environ.setdefault('PORTASWITCH_ADMIN_API_LOGIN', 'admin')
 os.environ.setdefault('PORTASWITCH_ADMIN_API_TOKEN', 'token')
 os.environ.setdefault('PORTASWITCH_SIP_SERVER_HOST', '1.2.3.4')
 
+import bss.adapters.portaswitch.adapter as adapter_module  # noqa: E402
 from bss.adapters.portaswitch.adapter import (ACCOUNT_LIST_PAGE,  # noqa: E402
                                               PortaSwitchAdapter)
-from bss.adapters.portaswitch.config import PortaSwitchSettings  # noqa: E402
+from bss.adapters.portaswitch.config import (DEFAULT_OFFICE_HIERARCHY_CACHE_TTL,  # noqa: E402
+                                             PortaSwitchSettings)
 
 MAIN = 100
 BRANCHES = [101, 102, 103]
@@ -86,9 +90,9 @@ class FakeAdminAPI:
         return {"customer_list": [{"i_customer": c} for c in self.branches]}
 
 
-def make_adapter(ttl, api):
+def make_adapter(ttl, api, **settings):
     adapter = object.__new__(PortaSwitchAdapter)
-    adapter._portaswitch_settings = PortaSwitchSettings(CONTACTS_CACHE_TTL=ttl)
+    adapter._portaswitch_settings = PortaSwitchSettings(CONTACTS_CACHE_TTL=ttl, **settings)
     adapter._init_contacts_cache_state()
     adapter._admin_api = api
     return adapter
@@ -97,6 +101,17 @@ def make_adapter(ttl, api):
 def age_entries(adapter, seconds):
     for office, (stored_at, rows) in list(adapter._accounts_cache.items()):
         adapter._accounts_cache[office] = (stored_at - seconds, rows)
+
+
+def age_hierarchy(adapter, seconds):
+    for cache in (adapter._office_main_cache, adapter._office_list_cache):
+        for key, (stored_at, value) in list(cache.items()):
+            cache[key] = (stored_at - seconds, value)
+
+
+def hierarchy_api(**kwargs):
+    office_type = {MAIN: 3, **{b: 2 for b in BRANCHES}}
+    return FakeAdminAPI({}, branches=BRANCHES, office_type=office_type, **kwargs)
 
 
 # --- reading a customer without get_total ------------------------------------
@@ -213,3 +228,169 @@ async def test_search_parameters_reach_every_page():
     await adapter._fetch_accounts_by_customer(MAIN, firstname="%ada%")
 
     assert all(call["firstname"] == "%ada%" for call in api.list_calls)
+
+
+# --- the hierarchy cache ------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_hierarchy_is_read_once_while_the_cache_is_on():
+    api = hierarchy_api()
+    adapter = make_adapter(60, api)
+
+    for _ in range(3):
+        assert await adapter._get_office_customer_ids(101) == (MAIN, [MAIN, *BRANCHES])
+
+    assert api.customer_info_calls == [101]
+    assert api.customer_list_calls == [MAIN]
+
+
+@pytest.mark.asyncio
+async def test_branches_of_one_hierarchy_share_its_office_list():
+    api = hierarchy_api()
+    adapter = make_adapter(60, api)
+
+    for branch in BRANCHES:
+        await adapter._get_office_customer_ids(branch)
+    await adapter._get_office_customer_ids(MAIN)
+
+    assert sorted(api.customer_info_calls) == sorted([*BRANCHES, MAIN])
+    assert api.customer_list_calls == [MAIN]
+
+
+@pytest.mark.asyncio
+async def test_a_customer_outside_a_hierarchy_is_cached_too():
+    api = FakeAdminAPI({})
+    adapter = make_adapter(60, api)
+
+    for _ in range(3):
+        assert await adapter._get_office_customer_ids(7) == (7, [7])
+
+    assert api.customer_info_calls == [7]
+    assert api.customer_list_calls == []
+
+
+@pytest.mark.asyncio
+async def test_with_the_cache_off_the_hierarchy_is_read_every_time():
+    api = hierarchy_api()
+    adapter = make_adapter(0, api)
+
+    for _ in range(3):
+        await adapter._get_office_customer_ids(101)
+
+    assert api.customer_info_calls == [101] * 3
+    assert api.customer_list_calls == [MAIN] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_falls_back_as_before_and_is_not_cached():
+    api = hierarchy_api()
+    api.fail_customer_list = 1
+    adapter = make_adapter(60, api)
+
+    assert await adapter._get_office_customer_ids(101) == (MAIN, [MAIN])
+    assert await adapter._get_office_customer_ids(101) == (MAIN, [MAIN, *BRANCHES])
+    assert api.customer_list_calls == [MAIN, MAIN]
+
+
+@pytest.mark.asyncio
+async def test_the_hierarchy_is_read_again_once_it_expires():
+    api = hierarchy_api()
+    adapter = make_adapter(60, api)
+    await adapter._get_office_customer_ids(101)
+
+    age_hierarchy(adapter, DEFAULT_OFFICE_HIERARCHY_CACHE_TTL + 1)
+    await adapter._get_office_customer_ids(101)
+
+    assert api.customer_info_calls == [101, 101]
+    assert api.customer_list_calls == [MAIN, MAIN]
+
+
+@pytest.mark.asyncio
+async def test_how_long_the_hierarchy_is_reused_is_a_setting():
+    api = hierarchy_api()
+    adapter = make_adapter(60, api, OFFICE_HIERARCHY_CACHE_TTL=30)
+    await adapter._get_office_customer_ids(101)
+
+    age_hierarchy(adapter, 29)
+    await adapter._get_office_customer_ids(101)
+    assert api.customer_list_calls == [MAIN]
+
+    age_hierarchy(adapter, 2)
+    await adapter._get_office_customer_ids(101)
+    assert api.customer_info_calls == [101, 101]
+    assert api.customer_list_calls == [MAIN, MAIN]
+
+
+@pytest.mark.asyncio
+async def test_a_zero_hierarchy_ttl_reads_it_every_time_and_keeps_the_accounts_cached():
+    accounts = {office: [account(office, office)] for office in [MAIN, *BRANCHES]}
+    office_type = {MAIN: 3, **{b: 2 for b in BRANCHES}}
+    api = FakeAdminAPI(accounts, branches=BRANCHES, office_type=office_type)
+    adapter = make_adapter(60, api, OFFICE_HIERARCHY_CACHE_TTL=0)
+
+    for _ in range(3):
+        _, offices = await adapter._get_office_customer_ids(101)
+        for office in offices:
+            await adapter._get_all_accounts_by_customer(office)
+
+    assert api.customer_info_calls == [101] * 3
+    assert api.customer_list_calls == [MAIN] * 3
+    assert not adapter._office_main_cache and not adapter._office_list_cache
+    assert sorted(call["i_customer"] for call in api.list_calls) == sorted([MAIN, *BRANCHES])
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("120", 120),
+    (120, 120),
+    ("0", 0),
+    ("", DEFAULT_OFFICE_HIERARCHY_CACHE_TTL),
+    ("  ", DEFAULT_OFFICE_HIERARCHY_CACHE_TTL),
+    (None, DEFAULT_OFFICE_HIERARCHY_CACHE_TTL),
+    ("ten minutes", DEFAULT_OFFICE_HIERARCHY_CACHE_TTL),
+    ("-5", DEFAULT_OFFICE_HIERARCHY_CACHE_TTL),
+])
+def test_an_unset_or_broken_hierarchy_ttl_falls_back_to_the_default(raw, expected):
+    assert PortaSwitchSettings(OFFICE_HIERARCHY_CACHE_TTL=raw).OFFICE_HIERARCHY_CACHE_TTL == expected
+
+
+def test_the_hierarchy_ttl_defaults_to_ten_minutes():
+    assert PortaSwitchSettings().OFFICE_HIERARCHY_CACHE_TTL == 600
+
+
+@pytest.mark.asyncio
+async def test_an_evicted_hierarchy_entry_takes_its_lock_with_it(monkeypatch):
+    monkeypatch.setattr(adapter_module, "OFFICE_HIERARCHY_CACHE_MAX", 2)
+    api = FakeAdminAPI({})
+    adapter = make_adapter(60, api)
+
+    for customer in (1, 2, 3, 4):
+        await adapter._get_office_customer_ids(customer)
+
+    assert sorted(adapter._office_main_cache) == [3, 4]
+    assert sorted(adapter._office_hierarchy_locks) == [("main", 3), ("main", 4)]
+
+
+@pytest.mark.asyncio
+async def test_a_lock_in_use_survives_the_eviction_of_its_entry(monkeypatch):
+    monkeypatch.setattr(adapter_module, "OFFICE_HIERARCHY_CACHE_MAX", 1)
+    api = FakeAdminAPI({})
+    adapter = make_adapter(60, api)
+    await adapter._get_office_customer_ids(1)
+
+    held = adapter._office_hierarchy_locks[("main", 1)]
+    async with held:
+        await adapter._get_office_customer_ids(2)
+        assert adapter._office_hierarchy_locks[("main", 1)] is held
+
+    assert sorted(adapter._office_main_cache) == [2]
+
+
+@pytest.mark.asyncio
+async def test_a_burst_reads_the_hierarchy_once():
+    api = hierarchy_api()
+    adapter = make_adapter(60, api)
+
+    await asyncio.gather(*(adapter._get_office_customer_ids(101) for _ in range(20)))
+
+    assert api.customer_info_calls == [101]
+    assert api.customer_list_calls == [MAIN]
