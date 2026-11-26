@@ -156,7 +156,7 @@ variables without a default are mandatory — the adapter does not start without
 | `PORTASWITCH_CONTACTS_SELECTING_EXTENSION_TYPES` | no | all — `Unassigned;Account;Group` | `extensions` mode only: which extension types are listed. An unknown name is read as `Unassigned` |
 | `PORTASWITCH_CONTACTS_SELECTING_CUSTOMER_IDS` | no | empty | `phonebook` and `phone_directory` modes: `i_customer`s whose account lists are scanned to match entries to accounts. Empty, each number is looked up on its own |
 | `PORTASWITCH_CONTACTS_SKIP_WITHOUT_EXTENSION` | no | `false` | `accounts` mode only: leave out accounts that have no extension |
-| `PORTASWITCH_CONTACTS_CACHE_TTL` | no | `0` — no cache | Seconds to reuse a customer's account list for contacts before reading it again. Pick a value well above one full read (WT-1922). With the cache on, which offices make up a hierarchy is reused for `PORTASWITCH_OFFICE_HIERARCHY_CACHE_TTL` (WT-2117) |
+| `PORTASWITCH_CONTACTS_CACHE_TTL` | no | `0` — no cache | Seconds to reuse a customer's account list for contacts before reading it again. Pick a value well above one full read (WT-1922). An older list is still served, and re-read behind the request, up to 10 times this; with the cache on, the offices of a hierarchy are re-read by one background task, 10 at a time; a hierarchy of more than 10 offices, or a customer of 1000 accounts or more, is kept from reaching that limit while anybody in it asked for contacts in the last hour; and which offices make up a hierarchy is reused for `PORTASWITCH_OFFICE_HIERARCHY_CACHE_TTL` (WT-2117). The cache is per replica, see [Contacts cache](#contacts-cache-portaswitch) |
 | `PORTASWITCH_OFFICE_HIERARCHY_CACHE_TTL` | no | `600` | Seconds to reuse which offices make up an office hierarchy, the main office and its branches, before asking the switch again. Used only with `PORTASWITCH_CONTACTS_CACHE_TTL` above 0. A branch office added, removed or moved shows in the contacts this much later at most, so lower it for a customer whose offices are being rearranged. `0` reads the hierarchy on every contacts request, two more requests each. An empty or invalid value means the default (WT-2117) |
 | `PORTASWITCH_CONTACTS_CUSTOM` | no | empty | Extra contacts appended in every mode: JSON objects separated by `;`, each `{"name": "…", "number": "…"}` |
 | `PORTASWITCH_CALL_HISTORY_DEFAULT_WINDOW_HOURS` | no | `24` | See [Call history date range](#call-history-date-range-portaswitch) |
@@ -435,6 +435,24 @@ and about 90 characters long. Nothing is stored: a single link cannot be revoked
 changing either voids every link already handed out — keep it stable across upgrades and identical on every replica. Without it
 these endpoints answer `501`. Needs `CAPABILITIES_RECORDINGS` (and
 `CAPABILITIES_TRANSCRIPTION` for the transcript).
+
+## Contacts cache (PortaSwitch)
+
+With `PORTASWITCH_CONTACTS_CACHE_TTL` above 0 the adapter keeps each customer's account list
+for contacts in memory. What follows from that cache being in the memory of one process:
+
+- **Each replica has its own.** Nothing is shared between adapter processes: every replica
+  reads, refreshes and keeps warm its own copy, so the requests the cache sends to PortaBilling
+  multiply by the number of replicas.
+- **Replicas can answer from lists read at different times**, up to 10 times the TTL apart.
+  Two pages of one contact list, or the same request sent twice, can come from different lists
+  when they reach different replicas. One replica can do the same when a refresh lands between
+  two page requests; more replicas make it more likely.
+- **What the cache sends, per replica.** A list older than the TTL is re-read behind the request
+  that finds it: one request per office, more for an office of over 1000 accounts, 10 at a time.
+  For a hierarchy of 416 offices in use, with a TTL of 60 s, that is 416 requests about once a
+  minute. A hierarchy that is kept warm and gets no request is re-read every 9 TTLs for an hour
+  after the last one: 416 requests per 9 minutes, about 0.8 a second on average.
 
 ## Call history date range (PortaSwitch)
 
