@@ -352,6 +352,13 @@ Checked against the NetSapiens developer sandbox (v45). Things that are easy to 
   contacts (the first as main), so a caller ID that is a colleague's DID matches a contact.
   An incoming CDR that ends on the user's own mailbox (`VMail`, `SpeakAccount`) is a
   missed call; the "X" before a transferred-to user is stripped from the callee.
+- **Call queues: the change shows a moment later.** An agent is a user (`1001@domain`) or
+  a device (`sip:1001a@domain`, URL-encoded in the login/logout path); `automatic` /
+  `offnet-automatic` is logged in, `manual` / `disabled` is not. Login and logout answer
+  202 and the agent rows change a second or two later, so the adapter keeps the state
+  asked for per (domain, queue, agent) and lays it over every read until NetSapiens shows
+  it or `CALL_QUEUE_APPLY_WINDOW` (10 s) passes. Do not drop the 5 s cache on a change:
+  the next poll would cache the old rows and the switch would flip back.
 - **SIP subscriptions need a strict PBX in mind.** NetSapiens answers a SUBSCRIBE whose
   From host is not the domain with 403, and a dialog SUBSCRIBE without
   `Accept: application/dialog-info+xml` with 489. Janus now sends the registered
