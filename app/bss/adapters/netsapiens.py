@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from json import JSONDecodeError, loads as load_json
 from typing import List, Dict, Tuple, Optional
+from urllib.parse import quote
 
 import requests
 import jwt
@@ -27,6 +28,7 @@ from bss.types import (Capabilities, UserInfo, EndUser, ContactInfo,
                        OTPCreateResponse, OTPVerifyRequest,
                        UserVoicemailsResponse, VoicemailMessage, VoicemailMessageDetails,
                        VoicemailMessageAttachment, VoicemailMessageType, UserVoicemailMessagePatch,
+                       CallQueue, UserCallQueuesResponse,
                        )
 from report_error import WebTritErrorException, raise_webtrit_error
 from request_trace import sanitize_data
@@ -34,6 +36,12 @@ from request_trace import sanitize_data
 VERSION = "0.5.0"
 
 NS_API_TIMEOUT = 20
+# The clients poll the queue list every few seconds while its screen is open: the queues and
+# agents of a domain are read once for all its users within this window
+CALL_QUEUES_CACHE_TTL = 5
+# availability types of an agent that NetSapiens dispatches calls to; "manual" (logged out,
+# though it may still take a single call) and "disabled" count as logged out
+AGENT_LOGGED_IN = ("automatic", "offnet-automatic")
 
 
 # Interface to Netsapiens cloud PBX https://docs.ns-api.com/reference/
@@ -414,6 +422,9 @@ class NetsapiensAdapter(BSSAdapter):
         self.tab_audience = config.get_conf_val("Netsapiens", "Tab", "Token", "Audience", default="") or self.sso_issuer
         self.tab_ttl = int(config.get_conf_val("Netsapiens", "Tab", "Token", "TTL", default=600))
         self._used_jti = {}
+        # domain -> (read at, queues by id, agent rows)
+        self._call_queues_cache: Dict[str, tuple] = {}
+        self._call_queues_lock = threading.Lock()
 
     @classmethod
     def name(cls) -> str:
@@ -456,13 +467,15 @@ class NetsapiensAdapter(BSSAdapter):
         # It refuses a presence PUBLISH, so sipPresence is left out.
         Capabilities.sip_dialogs,
         Capabilities.sip_mwi,
+        # NetSapiens call queues: the agent logs in to and out of them
+        Capabilities.call_center,
     ]
     # on unless switched off: the base defaults keep most of them off
     CONFIG_CAPABILITIES_OPTIONS = {
         **BSSAdapter.CONFIG_CAPABILITIES_OPTIONS,
         **{name: dict(BSSAdapter.CONFIG_CAPABILITIES_OPTIONS[name], default=True)
            for name in ("AUTO_PROVISION", "CUSTOM_METHODS", "CDRS", "RECORDINGS", "VOICEMAIL",
-                        "NOTIFICATIONS", "NOTIFICATIONS_PUSH", "CONFERENCE")},
+                        "NOTIFICATIONS", "NOTIFICATIONS_PUSH", "CONFERENCE", "CALL_CENTER")},
     }
 
     def get_capabilities(self) -> list:
@@ -1136,6 +1149,138 @@ class NetsapiensAdapter(BSSAdapter):
             # a refusal by NetSapiens (its domain key, an outage), not by this user's request
             raise_webtrit_error(500, error_message=f"NetSapiens refused the forward: HTTP {r.status_code}",
                                 extra_error_code="external_api_issue")
+
+    # ------------------------------------------------------------------ call queues
+    def _call_queue_rows(self, user_id: str, fresh: bool = False) -> Tuple[Dict[str, dict], List[dict]]:
+        """The queues of the user's domain by id, and every agent row of it (one per agent and queue)"""
+        _, domain = self.split_uid(user_id)
+        now = time.monotonic()
+        with self._call_queues_lock:
+            cached = self._call_queues_cache.get(domain)
+            if cached and not fresh and now - cached[0] < CALL_QUEUES_CACHE_TTL:
+                return cached[1], cached[2]
+        rows = []
+        for path in ("/callqueues", "/agents"):
+            r = self._ns("GET", user_id, path)
+            if r.status_code != 200:
+                raise_webtrit_error(500, error_message=f"NetSapiens did not list {path[1:]}: HTTP {r.status_code}",
+                                    extra_error_code="external_api_issue")
+            body = r.json()
+            rows.append(body if isinstance(body, list) else [])
+        queues = {str(q.get("callqueue")): q for q in rows[0] if q.get("callqueue") is not None}
+        with self._call_queues_lock:
+            self._call_queues_cache[domain] = (now, queues, rows[1])
+        return queues, rows[1]
+
+    def _forget_call_queues(self, user_id: str):
+        _, domain = self.split_uid(user_id)
+        with self._call_queues_lock:
+            self._call_queues_cache.pop(domain, None)
+
+    def _agent_ids(self, user_id: str) -> set:
+        """What the user's agent rows can be: the user itself (1001@domain) or one of its
+        devices (sip:1001a@domain), compared without "sip:" and case"""
+        uid, domain = self.split_uid(user_id)
+        ids = {f"{uid}@{domain}".lower()}
+        try:
+            r = self._ns("GET", user_id, f"/users/{uid}/devices")
+            devices = r.json() if r.status_code == 200 else []
+        except Exception as e:
+            logging.warning(f"Could not read the devices of {user_id}: {e}")
+            devices = []
+        for d in devices if isinstance(devices, list) else []:
+            if d.get("device"):
+                ids.add(f"{d['device']}@{domain}".lower())
+        return ids
+
+    @staticmethod
+    def _agent_key(row: dict) -> str:
+        agent_id = str(row.get("callqueue-agent-id") or "").lower()
+        return agent_id[4:] if agent_id.startswith("sip:") else agent_id
+
+    @staticmethod
+    def _logged_in(row: dict) -> bool:
+        return row.get("callqueue-agent-availability-type") in AGENT_LOGGED_IN
+
+    def _build_call_queues(self, queues: Dict[str, dict], agents: List[dict], mine: set,
+                           changed: Optional[Dict[str, bool]] = None) -> List[CallQueue]:
+        """The queues the user is an agent of. `changed`: queue -> the state just asked for,
+        which NetSapiens shows only a second or two after it accepted the change"""
+        changed = changed or {}
+        by_queue: Dict[str, List[dict]] = {}
+        for row in agents:
+            by_queue.setdefault(str(row.get("callqueue")), []).append(row)
+        items = []
+        for queue_id, rows in by_queue.items():
+            own = [row for row in rows if self._agent_key(row) in mine]
+            if not own:
+                continue
+            states = [changed[queue_id] if queue_id in changed and self._agent_key(row) in mine
+                      else self._logged_in(row) for row in rows]
+            queue = queues.get(queue_id, {})
+            waiting = queue.get("active-queued-calls-total-current")
+            items.append(CallQueue(
+                id=queue_id,
+                name=queue.get("description") or queue_id,
+                logged_in=changed[queue_id] if queue_id in changed
+                else any(self._logged_in(row) for row in own),
+                agents_total=len(rows),
+                agents_logged_in=sum(states),
+                callers_waiting=int(waiting) if isinstance(waiting, (int, float)) or str(waiting).isdigit() else None,
+            ))
+        return sorted(items, key=lambda q: q.id)
+
+    def _set_agent_login(self, user_id: str, queue_id: str, agent_id: str, logged_in: bool):
+        action = "login" if logged_in else "logout"
+        r = self._ns("PATCH", user_id, f"/callqueues/{queue_id}/agents/{quote(agent_id, safe='')}/{action}")
+        if r.status_code == 404:
+            raise_webtrit_error(404, error_message=f"The user is not an agent of a call queue with such id: {queue_id}",
+                                extra_error_code="call_queue_not_found")
+        if r.status_code >= 400:
+            raise_webtrit_error(500, error_message=f"NetSapiens refused the agent {action}: HTTP {r.status_code}",
+                                extra_error_code="external_api_issue")
+
+    def retrieve_call_queues(self, session: SessionInfo, user: UserInfo) -> UserCallQueuesResponse:
+        """The call queues the user (or one of its devices) is an agent of. Empty when it is
+        none's, which hides the feature in the app"""
+        user_id = self._id(session.user_id)
+        queues, agents = self._call_queue_rows(user_id)
+        return UserCallQueuesResponse(items=self._build_call_queues(queues, agents, self._agent_ids(user_id)))
+
+    def set_call_queue_login(self, session: SessionInfo, user: UserInfo,
+                             queue_id: str, logged_in: bool) -> CallQueue:
+        """Logs every agent row of the user in the queue in or out. NetSapiens accepts the
+        change (202) and applies it a moment later, so the answer gives the state asked for."""
+        user_id = self._id(session.user_id)
+        queues, agents = self._call_queue_rows(user_id, fresh=True)
+        mine = self._agent_ids(user_id)
+        own = [row for row in agents if str(row.get("callqueue")) == str(queue_id) and self._agent_key(row) in mine]
+        if not own:
+            raise_webtrit_error(404, error_message=f"The user is not an agent of a call queue with such id: {queue_id}",
+                                extra_error_code="call_queue_not_found")
+        try:
+            for row in own:
+                self._set_agent_login(user_id, str(queue_id), row["callqueue-agent-id"], logged_in)
+        finally:
+            self._forget_call_queues(user_id)
+        items = self._build_call_queues(queues, agents, mine, {str(queue_id): logged_in})
+        return next(q for q in items if q.id == str(queue_id))
+
+    def set_all_call_queues_login(self, session: SessionInfo, user: UserInfo,
+                                  logged_in: bool) -> UserCallQueuesResponse:
+        """One request per agent id of the user ("all" queues), not one per queue"""
+        user_id = self._id(session.user_id)
+        queues, agents = self._call_queue_rows(user_id, fresh=True)
+        mine = self._agent_ids(user_id)
+        own = [row for row in agents if self._agent_key(row) in mine]
+        try:
+            for agent_id in sorted({row["callqueue-agent-id"] for row in own}):
+                self._set_agent_login(user_id, "all", agent_id, logged_in)
+        finally:
+            if own:
+                self._forget_call_queues(user_id)
+        changed = {str(row.get("callqueue")): logged_in for row in own}
+        return UserCallQueuesResponse(items=self._build_call_queues(queues, agents, mine, changed))
 
     # ------------------------------------------------------------------ mapping
     def netsapiens_to_webtrit_obj(self, ext: dict, produce_user_info=True,

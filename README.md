@@ -324,7 +324,18 @@ PBX over SIP for line state (`sipDialogs`, BLF) and for the voicemail indicator
 (`sipMwi`); NetSapiens answers both. `sipPresence` is not offered: NetSapiens refuses a
 presence PUBLISH (403). Each one can be switched off with the usual
 `CAPABILITIES_<NAME>=false` (e.g. `CAPABILITIES_SIP_DIALOGS`). The sign-in capabilities
-follow the settings above. Not supported: OTP sign-in, SMS, call center, transcription.
+follow the settings above. Not supported: OTP sign-in, SMS, transcription.
+
+**Call queues** (`callCenter`, on by default) list the NetSapiens call queues the user is
+an agent of, as the user itself (`1001@domain`) or through one of its devices
+(`sip:1001a@domain`), with the agents logged in and the callers waiting. An agent whose
+availability is `automatic` (or `offnet-automatic`) is logged in; `manual` is logged out,
+though NetSapiens may still offer it a single call, and so is `disabled`. Logging in or
+out changes every agent entry of the user in the queue, or with "all queues" one request
+per entry. NetSapiens applies the change a second or two after it accepted it, so the
+answer gives the state asked for. The queues and agents of a domain are read once every
+5 s for all its users, as the apps poll the list while its screen is open. A user who is
+no agent gets an empty list, which hides the screen.
 
 ## Outbound connection pool (PortaSwitch)
 

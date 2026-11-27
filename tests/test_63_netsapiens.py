@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import time
+from urllib.parse import unquote
 
 _app_path = os.path.join(os.path.dirname(__file__), '..', 'app')
 sys.path.insert(0, _app_path)
@@ -91,6 +92,22 @@ VOICEMAIL = {"new": [{"filename": "vm-1.wav", "file-duration-seconds": 11, "file
                       "created-datetime": "2026-11-13T11:51:07+00:00", "voicemail-from-user": "1002",
                       "file-access-url": "https://ns.example/audio/vm-1.wav"}],
              "save": []}
+CALLQUEUES = [{"callqueue": "2100", "description": "Sales", "active-queued-calls-total-current": 2},
+              {"callqueue": "2300", "description": "Support", "active-queued-calls-total-current": 0}]
+# one row per agent and queue: 1001 is an agent in 2100 as a user and in 2200 through its
+# device 1001a; 2200 is not in the queue list (no description, no counters)
+AGENTS = [
+    {"callqueue": "2100", "callqueue-agent-id": f"1001@{DOMAIN}", "callqueue-agent-entry-type": "user",
+     "callqueue-agent-availability-type": "automatic"},
+    {"callqueue": "2100", "callqueue-agent-id": f"1002@{DOMAIN}", "callqueue-agent-entry-type": "user",
+     "callqueue-agent-availability-type": "manual"},
+    {"callqueue": "2200", "callqueue-agent-id": f"sip:1001a@{DOMAIN}", "callqueue-agent-entry-type": "device",
+     "callqueue-agent-availability-type": "manual"},
+    {"callqueue": "2300", "callqueue-agent-id": f"1002@{DOMAIN}", "callqueue-agent-entry-type": "user",
+     "callqueue-agent-availability-type": "offnet-automatic"},
+    {"callqueue": "2300", "callqueue-agent-id": f"1000@{DOMAIN}", "callqueue-agent-entry-type": "user",
+     "callqueue-agent-availability-type": "disabled"},
+]
 
 
 class FakeResponse:
@@ -123,6 +140,10 @@ class FakeNetSapiens:
         self.refused_users = set()
         self.save_status = 202
         self.phonenumbers_status = 200
+        self.agents = [dict(a) for a in AGENTS]
+        self.agent_actions = []
+        self.agent_action_status = 202
+        self.queue_reads = 0
 
     def __call__(self, method, url, timeout=None, headers=None, json=None, **kwargs):
         self.auth.append((url, (headers or {}).get("Authorization")))
@@ -180,6 +201,20 @@ class FakeNetSapiens:
                 return FakeResponse({}, status_code=self.save_status)
             folder = path.rsplit("/", 1)[-1]
             return FakeResponse(VOICEMAIL.get(folder, []))
+        if path == f"/domains/{DOMAIN}/callqueues":
+            self.queue_reads += 1
+            return FakeResponse(CALLQUEUES)
+        if path == f"/domains/{DOMAIN}/agents":
+            return FakeResponse([dict(a) for a in self.agents])
+        if method == "PATCH" and "/callqueues/" in path and path.endswith(("/login", "/logout")):
+            queue, agent_id, action = path.split("/callqueues/")[1].split("/agents/")[0], \
+                *path.split("/agents/")[1].rsplit("/", 1)
+            agent_id = unquote(agent_id)
+            self.agent_actions.append((queue, agent_id, action))
+            if self.agent_action_status >= 400:
+                return FakeResponse({"code": self.agent_action_status}, status_code=self.agent_action_status)
+            # NetSapiens applies it a moment later: the rows stay as they were for now
+            return FakeResponse({"code": 202, "message": "Accepted"}, status_code=202)
         if url.startswith("https://ns.example/"):
             return FakeResponse(None, content=b"RIFF....WAVE")
         return FakeResponse({"code": 404}, status_code=404)
@@ -701,3 +736,84 @@ class TestWebTabToken:
         with pytest.raises(WebTritErrorException) as error:
             adapter.custom_method_private(session, f"1001@{DOMAIN}", "something", {})
         assert error.value.status_code == 404
+
+
+class TestCallQueues:
+    def queues(self, adapter, user="1001"):
+        session = adapter.autoprovision_session(sso_token(sub=f"{user}@{DOMAIN}"))
+        return session, adapter.retrieve_call_queues(session, UserInfo(user_id=f"{user}@{DOMAIN}")).items
+
+    def test_capability(self, adapter):
+        assert Capabilities.call_center in set(adapter.get_capabilities())
+
+    def test_the_queues_of_the_user_and_of_its_device(self, adapter):
+        _, items = self.queues(adapter)
+        assert [(q.id, q.name, q.logged_in, q.agents_total, q.agents_logged_in, q.callers_waiting)
+                for q in items] == [("2100", "Sales", True, 2, 1, 2),
+                                    # through 1001a; a queue missing from the list has no counters
+                                    ("2200", "2200", False, 1, 0, None)]
+
+    def test_availability_types(self, adapter):
+        # offnet-automatic dispatches to the agent's off-net number: logged in; disabled is not
+        _, items = self.queues(adapter, "1000")
+        assert [(q.id, q.logged_in, q.agents_total, q.agents_logged_in) for q in items] == [("2300", False, 2, 1)]
+
+    def test_no_agent_no_queues(self, adapter, ns):
+        ns.agents = [a for a in ns.agents if "1001" not in a["callqueue-agent-id"]]
+        _, items = self.queues(adapter)
+        assert items == []
+
+    def test_log_in_to_one_queue(self, adapter, ns):
+        session, _ = self.queues(adapter)
+        queue = adapter.set_call_queue_login(session, UserInfo(user_id=f"1001@{DOMAIN}"), "2200", True)
+        # the agent row is the device's, its "sip:" id goes into the path encoded
+        assert ns.agent_actions == [("2200", f"sip:1001a@{DOMAIN}", "login")]
+        assert f"/callqueues/2200/agents/sip%3A1001a%40{DOMAIN}/login" in ns.auth[-1][0]
+        # NetSapiens applies it a moment later: the answer gives the state asked for
+        assert (queue.id, queue.logged_in, queue.agents_logged_in) == ("2200", True, 1)
+
+    def test_log_out_of_one_queue(self, adapter, ns):
+        session, _ = self.queues(adapter)
+        queue = adapter.set_call_queue_login(session, UserInfo(user_id=f"1001@{DOMAIN}"), "2100", False)
+        assert ns.agent_actions == [("2100", f"1001@{DOMAIN}", "logout")]
+        assert (queue.logged_in, queue.agents_total, queue.agents_logged_in) == (False, 2, 0)
+
+    def test_a_queue_of_others_is_not_found(self, adapter, ns):
+        session, _ = self.queues(adapter)
+        with pytest.raises(WebTritErrorException) as error:
+            adapter.set_call_queue_login(session, UserInfo(user_id=f"1001@{DOMAIN}"), "2300", True)
+        assert (error.value.status_code, error.value.code) == (404, "call_queue_not_found")
+        assert ns.agent_actions == []
+
+    def test_a_refused_change(self, adapter, ns):
+        session, _ = self.queues(adapter)
+        ns.agent_action_status = 403
+        with pytest.raises(WebTritErrorException) as error:
+            adapter.set_call_queue_login(session, UserInfo(user_id=f"1001@{DOMAIN}"), "2100", False)
+        assert (error.value.status_code, error.value.code) == (500, "external_api_issue")
+
+    def test_all_queues_at_once(self, adapter, ns):
+        session, _ = self.queues(adapter)
+        result = adapter.set_all_call_queues_login(session, UserInfo(user_id=f"1001@{DOMAIN}"), False)
+        # one request per agent id of the user, for all its queues
+        assert sorted(ns.agent_actions) == [("all", f"1001@{DOMAIN}", "logout"),
+                                            ("all", f"sip:1001a@{DOMAIN}", "logout")]
+        assert [(q.id, q.logged_in) for q in result.items] == [("2100", False), ("2200", False)]
+
+    def test_all_queues_of_no_agent_change_nothing(self, adapter, ns):
+        ns.agents = []
+        session, _ = self.queues(adapter)
+        result = adapter.set_all_call_queues_login(session, UserInfo(user_id=f"1001@{DOMAIN}"), True)
+        assert result.items == [] and ns.agent_actions == []
+
+    def test_polls_share_one_read_until_a_change(self, adapter, ns):
+        session, _ = self.queues(adapter)
+        self.queues(adapter)
+        assert ns.queue_reads == 1
+        adapter.set_call_queue_login(session, UserInfo(user_id=f"1001@{DOMAIN}"), "2100", False)
+        reads = ns.queue_reads
+        # the change is read back from NetSapiens, not from the cache
+        ns.agents[0]["callqueue-agent-availability-type"] = "manual"
+        _, items = self.queues(adapter)
+        assert ns.queue_reads == reads + 1
+        assert items[0].logged_in is False
