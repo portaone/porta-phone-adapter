@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from json import JSONDecodeError, loads as load_json
 from typing import List, Dict, Tuple, Optional
+from urllib.parse import quote
 
 import requests
 import jwt
@@ -27,6 +28,7 @@ from bss.types import (Capabilities, UserInfo, EndUser, ContactInfo,
                        OTPCreateResponse, OTPVerifyRequest,
                        UserVoicemailsResponse, VoicemailMessage, VoicemailMessageDetails,
                        VoicemailMessageAttachment, VoicemailMessageType, UserVoicemailMessagePatch,
+                       CallQueue, UserCallQueuesResponse,
                        )
 from report_error import WebTritErrorException, raise_webtrit_error
 from request_trace import sanitize_data
@@ -34,6 +36,15 @@ from request_trace import sanitize_data
 VERSION = "0.5.0"
 
 NS_API_TIMEOUT = 20
+# The clients poll the queue list every few seconds while its screen is open: the queues and
+# agents of a domain are read once for all its users within this window
+CALL_QUEUES_CACHE_TTL = 5
+# NetSapiens shows an agent log-in or log-out a second or two after it accepted it; until then,
+# and for this long at most, the queue list gives the state asked for
+CALL_QUEUE_APPLY_WINDOW = 10
+# availability types of an agent that NetSapiens dispatches calls to; "manual" (logged out,
+# though it may still take a single call) and "disabled" count as logged out
+AGENT_LOGGED_IN = ("automatic", "offnet-automatic")
 
 
 # Interface to Netsapiens cloud PBX https://docs.ns-api.com/reference/
@@ -414,6 +425,15 @@ class NetsapiensAdapter(BSSAdapter):
         self.tab_audience = config.get_conf_val("Netsapiens", "Tab", "Token", "Audience", default="") or self.sso_issuer
         self.tab_ttl = int(config.get_conf_val("Netsapiens", "Tab", "Token", "TTL", default=600))
         self._used_jti = {}
+        # domain -> (read at, queues by id, agent rows)
+        self._call_queues_cache: Dict[str, tuple] = {}
+        self._call_queues_lock = threading.Lock()
+        # domain -> the lock of its one read at a time
+        self._call_queue_read_locks: Dict[str, threading.Lock] = {}
+        # user id -> (read at, its agent ids)
+        self._agent_ids_cache: Dict[str, tuple] = {}
+        # (domain, queue, agent) -> (state asked for, until): changes NetSapiens has yet to show
+        self._pending_logins: Dict[tuple, tuple] = {}
 
     @classmethod
     def name(cls) -> str:
@@ -449,18 +469,22 @@ class NetsapiensAdapter(BSSAdapter):
         # trash and forward are Core-side features on top of voicemail
         Capabilities.voicemail_trash,
         Capabilities.voicemail_forward,
+        # the forward itself is NetSapiens': into the recipient's mailbox, not a copy in Core
+        Capabilities.voicemail_forward_adaptee,
         # Core subscribes to the PBX over SIP: NetSapiens answers dialog and
         # message-summary subscriptions (it needs Expires above 120, Core sends 3600).
         # It refuses a presence PUBLISH, so sipPresence is left out.
         Capabilities.sip_dialogs,
         Capabilities.sip_mwi,
+        # NetSapiens call queues: the agent logs in to and out of them
+        Capabilities.call_center,
     ]
     # on unless switched off: the base defaults keep most of them off
     CONFIG_CAPABILITIES_OPTIONS = {
         **BSSAdapter.CONFIG_CAPABILITIES_OPTIONS,
         **{name: dict(BSSAdapter.CONFIG_CAPABILITIES_OPTIONS[name], default=True)
            for name in ("AUTO_PROVISION", "CUSTOM_METHODS", "CDRS", "RECORDINGS", "VOICEMAIL",
-                        "NOTIFICATIONS", "NOTIFICATIONS_PUSH", "CONFERENCE")},
+                        "NOTIFICATIONS", "NOTIFICATIONS_PUSH", "CONFERENCE", "CALL_CENTER")},
     }
 
     def get_capabilities(self) -> list:
@@ -767,23 +791,39 @@ class NetsapiensAdapter(BSSAdapter):
         self._apply_dids(end_user, user.user_id)
         return end_user
 
+    def _dids_by_user(self, user_id: str) -> Dict[str, List[str]]:
+        """DIDs are not on the users: the domain's /phonenumbers routes each one to a user.
+        Read once per request and shared out, E.164 with a "+" """
+        try:
+            r = self._ns("GET", user_id, "/phonenumbers")
+            if r.status_code != 200:
+                # e.g. a domain key without access to the phone numbers: every DID would go unnoticed
+                logging.warning(f"Could not read the DIDs of the domain of {user_id}: HTTP {r.status_code}")
+                return {}
+            numbers = r.json()
+        except Exception as e:
+            logging.warning(f"Could not read the DIDs of the domain of {user_id}: {e}")
+            return {}
+        dids: Dict[str, List[str]] = {}
+        for p in numbers if isinstance(numbers, list) else []:
+            if p.get("phonenumber") and p.get("dial-rule-translation-destination-user"):
+                dids.setdefault(str(p["dial-rule-translation-destination-user"]), []).append(f"+{p['phonenumber']}")
+        return dids
+
+    @staticmethod
+    def _set_dids(numbers: Optional[Numbers], dids: List[str]):
+        """The first DID is the main number - the one the user calls out with and is found by;
+        an extension without one keeps the extension as its main number"""
+        if numbers and dids:
+            numbers.main = dids[0]
+            numbers.additional = dids[1:]
+
     def _apply_dids(self, end_user: EndUser, user_id: str):
-        """DIDs are not on the user: take the ones routed to this user, so Core can find the
-        user by phone number (a third-party push addresses users by number)"""
+        """So Core can find the user by phone number (a third-party push addresses users by number)"""
         if not end_user.numbers:
             return
         uid, _ = self.split_uid(user_id)
-        try:
-            r = self._ns("GET", user_id, "/phonenumbers")
-            numbers = r.json() if r.status_code == 200 else []
-        except Exception as e:
-            logging.warning(f"Could not read the DIDs of {user_id}: {e}")
-            return
-        dids = [f"+{p['phonenumber']}" for p in numbers or []
-                if p.get("phonenumber") and str(p.get("dial-rule-translation-destination-user")) == str(uid)]
-        if dids:
-            end_user.numbers.main = dids[0]
-            end_user.numbers.additional = dids[1:]
+        self._set_dids(end_user.numbers, self._dids_by_user(user_id).get(str(uid), []))
 
     def retrieve_contacts(self, session: SessionInfo, user: UserInfo) -> List[ContactInfo]:
         """List of other extensions in the PBX"""
@@ -795,6 +835,12 @@ class NetsapiensAdapter(BSSAdapter):
             for x in ext_list
             if x.get("uid") != user.user_id
         ]
+        # the caller ID of a call from a colleague is often their DID: without it the app
+        # cannot tell whose number it is
+        dids = self._dids_by_user(user.user_id)
+        for c in contacts:
+            if c.numbers:
+                self._set_dids(c.numbers, dids.get(str(c.numbers.ext), []))
         self._apply_registration_state(contacts, user.user_id)
         return contacts
 
@@ -916,7 +962,7 @@ class NetsapiensAdapter(BSSAdapter):
 
     def retrieve_call_recording(self, session: SessionInfo, recording_id) -> tuple:
         """The recording of a call, as WAV. NetSapiens keeps it as GSM 6.10, which browsers cannot
-        play, so it is re-encoded to PCM when ffmpeg is installed."""
+        play, so it is re-encoded to PCM with sox."""
         recording_id = self._id(recording_id)
         rec = self._recording(self._id(session.user_id), recording_id)
         if not rec:
@@ -928,19 +974,19 @@ class NetsapiensAdapter(BSSAdapter):
                                 extra_error_code="recording_not_found")
         return "audio/wav", iter([self._transcode(r.content, "wav") or r.content])
 
-    # ffmpeg output options per format the adapter can deliver
+    # sox output options per format the adapter can deliver: 8 kHz mono, as a phone call is
     TRANSCODE = {
-        "wav": ["-acodec", "pcm_s16le", "-ar", "8000", "-ac", "1", "-f", "wav"],
-        "mp3": ["-acodec", "libmp3lame", "-ar", "8000", "-ac", "1", "-b:a", "16k", "-f", "mp3"],
+        "wav": ["-t", "wav", "-e", "signed-integer", "-b", "16", "-r", "8000", "-c", "1"],
+        "mp3": ["-t", "mp3", "-r", "8000", "-c", "1", "-C", "16"],
     }
 
     @classmethod
     def _transcode(cls, data: bytes, file_format: str) -> Optional[bytes]:
-        """Re-encode audio with ffmpeg; None when ffmpeg is missing or fails"""
-        if not shutil.which("ffmpeg"):
+        """Re-encode a WAV (PCM or GSM 6.10) with sox; None when sox is missing or fails"""
+        if not shutil.which("sox"):
             return None
         try:
-            out = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", *cls.TRANSCODE[file_format], "pipe:1"],
+            out = subprocess.run(["sox", "-q", "-t", "wav", "-", *cls.TRANSCODE[file_format], "-"],
                                  input=data, capture_output=True, timeout=30, check=True).stdout
             return out or None
         except (subprocess.SubprocessError, OSError) as e:
@@ -1021,9 +1067,9 @@ class NetsapiensAdapter(BSSAdapter):
 
     def retrieve_voicemail_message_attachment(self, session, message_id, file_format) -> tuple:
         """NetSapiens serves wav. mp3 is what Core asks for when it keeps a copy of a forwarded
-        message, so it is re-encoded with ffmpeg; without ffmpeg only wav is offered."""
+        message, so it is re-encoded with sox; without sox only wav is offered."""
         file_format = (file_format or "wav").lower()
-        if file_format not in self.TRANSCODE or (file_format != "wav" and not shutil.which("ffmpeg")):
+        if file_format not in self.TRANSCODE or (file_format != "wav" and not shutil.which("sox")):
             raise_webtrit_error(422, error_message=f"{file_format} is not available from NetSapiens",
                                 extra_error_code="unsupported_file_format")
         m = self._vm_find(self._id(session.user_id), message_id)
@@ -1044,9 +1090,28 @@ class NetsapiensAdapter(BSSAdapter):
         user_id = self._id(session.user_id)
         m = self._vm_find(user_id, message_id)
         uid, _ = self.split_uid(user_id)
-        # NetSapiens has one transition: new -> save (heard and kept); it cannot be undone
+        # NetSapiens has one transition: new -> save (heard and kept); it cannot be undone, so
+        # a request to take a heard message back to unheard is refused rather than reported done
+        if m["_folder"] == "save" and body.seen is False:
+            raise_webtrit_error(422, error_message="NetSapiens cannot mark a heard voicemail unheard again",
+                                extra_error_code="unsupported_operation")
+        if m["_folder"] == "save" and body.saved is False:
+            raise_webtrit_error(422, error_message="NetSapiens cannot move a voicemail out of its saved folder",
+                                extra_error_code="unsupported_operation")
+        if m["_folder"] == "new" and body.seen and body.saved is False:
+            raise_webtrit_error(422, error_message="NetSapiens keeps a heard voicemail in its saved folder",
+                                extra_error_code="unsupported_operation")
+        if m["_folder"] == "new" and body.saved and body.seen is False:
+            raise_webtrit_error(422, error_message="NetSapiens marks a saved voicemail heard",
+                                extra_error_code="unsupported_operation")
         if (body.seen or body.saved) and m["_folder"] == "new":
-            self._ns("PATCH", user_id, f"/users/{uid}/voicemails/new/{message_id}/save")
+            r = self._ns("PATCH", user_id, f"/users/{uid}/voicemails/new/{message_id}/save")
+            if r.status_code == 404:
+                raise_webtrit_error(404, error_message=f"NetSapiens could not save the message: HTTP {r.status_code}")
+            if r.status_code >= 400:
+                # a refusal by NetSapiens, not by this user's request
+                raise_webtrit_error(500, error_message=f"NetSapiens could not save the message: HTTP {r.status_code}",
+                                    extra_error_code="external_api_issue")
             m["_folder"] = "save"
         return UserVoicemailMessagePatch(seen=m["_folder"] != "new", saved=m["_folder"] == "save")
 
@@ -1057,6 +1122,227 @@ class NetsapiensAdapter(BSSAdapter):
         r = self._ns("DELETE", user_id, f"/users/{uid}/voicemails/{m['_folder']}/{message_id}")
         if r.status_code >= 400:
             raise_webtrit_error(r.status_code, error_message=f"NetSapiens refused the delete: HTTP {r.status_code}")
+
+    def forward_voicemail_message(self, session, message_id, to_user_id) -> None:
+        """NetSapiens' own forward: the recipient gets the message as a new one in their mailbox.
+        NetSapiens forwards only a saved message ("Source file not valid" from new), so an
+        unheard one is saved first: forwarding marks it heard, also when the forward then fails.
+        A 404 from the forward is reported as recipient_not_found, though a message deleted in
+        between would answer the same."""
+        user_id = self._id(session.user_id)
+        uid, domain = self.split_uid(user_id)
+        to_uid, to_domain = self.split_uid(str(to_user_id))
+        if not to_uid or to_domain != domain:
+            raise_webtrit_error(404, error_message=f"No user {to_user_id} in the domain {domain}",
+                                extra_error_code="recipient_not_found")
+        m = self._vm_find(user_id, message_id)
+        if m["_folder"] == "new":
+            s = self._ns("PATCH", user_id, f"/users/{uid}/voicemails/new/{message_id}/save")
+            if s.status_code >= 400:
+                # the forward would only fail with "Source file not valid", hiding this cause
+                save_refused = f"NetSapiens could not save the message before forwarding it: HTTP {s.status_code}"
+                if s.status_code == 404:
+                    raise_webtrit_error(404, error_message=save_refused)
+                raise_webtrit_error(500, error_message=save_refused, extra_error_code="external_api_issue")
+        r = self._ns("PATCH", user_id, f"/users/{uid}/voicemails/save/{message_id}/forward",
+                     json={"voicemail-forward-new-destination": to_uid})
+        if r.status_code == 507:
+            # what NetSapiens answers for a mailbox that cannot take it (and for no mailbox at all)
+            raise_webtrit_error(422, error_message=f"The mailbox of {to_user_id} cannot take the message",
+                                extra_error_code="recipient_mailbox_full")
+        if r.status_code == 404:
+            # the message was found above, so what NetSapiens does not know is the recipient
+            raise_webtrit_error(404, error_message=f"NetSapiens has no user {to_user_id}",
+                                extra_error_code="recipient_not_found")
+        if r.status_code >= 400:
+            # a refusal by NetSapiens (its domain key, an outage), not by this user's request
+            raise_webtrit_error(500, error_message=f"NetSapiens refused the forward: HTTP {r.status_code}",
+                                extra_error_code="external_api_issue")
+
+    # ------------------------------------------------------------------ call queues
+    def _call_queue_read(self, user_id: str, path: str) -> list:
+        """A list of the user's domain, or [] when the domain key may not read it"""
+        try:
+            r = self._ns("GET", user_id, path)
+            if r.status_code in (403, 404):
+                # a key without the call center scope: no queues, so the screen is hidden
+                logging.warning(f"NetSapiens answered HTTP {r.status_code} on {path}: no call queues shown")
+                return []
+            if r.status_code != 200:
+                raise_webtrit_error(500, error_message=f"NetSapiens did not list {path[1:]}: HTTP {r.status_code}",
+                                    extra_error_code="external_api_issue")
+            body = r.json()
+        except (requests.RequestException, ValueError) as e:
+            logging.warning(f"Could not read {path} from NetSapiens: {e}")
+            raise_webtrit_error(500, error_message=f"NetSapiens did not list {path[1:]}",
+                                extra_error_code="external_api_issue")
+        return body if isinstance(body, list) else []
+
+    def _call_queue_rows(self, user_id: str, fresh: bool = False) -> Tuple[Dict[str, dict], List[dict]]:
+        """The queues of the user's domain by id, and every agent row of it (one per agent and queue).
+        One read at a time per domain: the polls that miss the cache together wait for it."""
+        _, domain = self.split_uid(user_id)
+        with self._call_queues_lock:
+            cached = self._call_queues_cache.get(domain)
+            if cached and not fresh and time.monotonic() - cached[0] < CALL_QUEUES_CACHE_TTL:
+                return cached[1], cached[2]
+            read_lock = self._call_queue_read_locks.setdefault(domain, threading.Lock())
+        with read_lock:
+            with self._call_queues_lock:
+                cached = self._call_queues_cache.get(domain)
+                if cached and not fresh and time.monotonic() - cached[0] < CALL_QUEUES_CACHE_TTL:
+                    return cached[1], cached[2]
+            read_at = time.monotonic()
+            queue_list = self._call_queue_read(user_id, "/callqueues")
+            queues = {str(q.get("callqueue")): q for q in queue_list if q.get("callqueue") is not None}
+            # per queue: the domain's /agents lists the agents of one queue only
+            agents = [
+                row
+                for queue in queues
+                for row in self._call_queue_read(user_id, f"/callqueues/{quote(queue, safe='')}/agents")
+            ]
+            with self._call_queues_lock:
+                self._call_queues_cache[domain] = (read_at, queues, agents)
+        return queues, agents
+
+    def _agent_ids(self, user_id: str, strict: bool = False) -> set:
+        """What the user's agent rows can be: the user itself (1001@domain) or one of its
+        devices (sip:1001a@domain), compared without "sip:" and case. When the devices cannot
+        be read, only the user itself; `strict` (before a change) refuses instead, as a queue
+        the user is in only through a device would otherwise look like one of others"""
+        uid, domain = self.split_uid(user_id)
+        with self._call_queues_lock:
+            cached = self._agent_ids_cache.get(user_id)
+            if cached and time.monotonic() - cached[0] < CALL_QUEUES_CACHE_TTL:
+                return cached[1]
+        ids = {f"{uid}@{domain}".lower()}
+        read_at = time.monotonic()
+        try:
+            r = self._ns("GET", user_id, f"/users/{uid}/devices")
+            problem = None if r.status_code == 200 else f"HTTP {r.status_code}"
+            devices = r.json() if r.status_code == 200 else []
+        except (requests.RequestException, ValueError) as e:
+            problem, devices = str(e), []
+        if problem:
+            logging.warning(f"Could not read the devices of {user_id}: {problem}")
+            if strict:
+                raise_webtrit_error(500, error_message=f"NetSapiens did not list the devices of {user_id}",
+                                    extra_error_code="external_api_issue")
+            return ids
+        for d in devices if isinstance(devices, list) else []:
+            if d.get("device"):
+                ids.add(f"{d['device']}@{domain}".lower())
+        with self._call_queues_lock:
+            self._agent_ids_cache[user_id] = (read_at, ids)
+        return ids
+
+    @staticmethod
+    def _agent_key(row: dict) -> str:
+        agent_id = str(row.get("callqueue-agent-id") or "").lower()
+        return agent_id[4:] if agent_id.startswith("sip:") else agent_id
+
+    @staticmethod
+    def _logged_in(row: dict) -> bool:
+        return row.get("callqueue-agent-availability-type") in AGENT_LOGGED_IN
+
+    def _expect_login(self, domain: str, queue_id: str, row: dict, logged_in: bool):
+        """NetSapiens accepted a change (202) it shows only a second or two later: until it
+        does, or for CALL_QUEUE_APPLY_WINDOW at most, every read gives the state asked for"""
+        with self._call_queues_lock:
+            self._pending_logins[(domain, queue_id, self._agent_key(row))] = \
+                (logged_in, time.monotonic() + CALL_QUEUE_APPLY_WINDOW)
+
+    def _row_logged_in(self, domain: str, queue_id: str, row: dict) -> bool:
+        key = (domain, queue_id, self._agent_key(row))
+        shown = self._logged_in(row)
+        with self._call_queues_lock:
+            pending = self._pending_logins.get(key)
+            if pending is None:
+                return shown
+            asked, until = pending
+            if shown == asked or time.monotonic() >= until:
+                # applied, or not within the window: what NetSapiens shows is the state
+                del self._pending_logins[key]
+                return shown
+            return asked
+
+    def _build_call_queues(self, domain: str, queues: Dict[str, dict], agents: List[dict],
+                           mine: set) -> List[CallQueue]:
+        """The queues the user is an agent of, with the changes NetSapiens has yet to show"""
+        by_queue: Dict[str, List[dict]] = {}
+        for row in agents:
+            by_queue.setdefault(str(row.get("callqueue")), []).append(row)
+        items = []
+        for queue_id, rows in by_queue.items():
+            if not any(self._agent_key(row) in mine for row in rows):
+                continue
+            states = [(self._agent_key(row) in mine, self._row_logged_in(domain, queue_id, row)) for row in rows]
+            queue = queues.get(queue_id, {})
+            waiting = queue.get("active-queued-calls-total-current")
+            items.append(CallQueue(
+                id=queue_id,
+                name=queue.get("description") or queue_id,
+                logged_in=any(state for own, state in states if own),
+                agents_total=len(rows),
+                agents_logged_in=sum(state for _, state in states),
+                callers_waiting=int(waiting) if isinstance(waiting, (int, float)) or str(waiting).isdigit() else None,
+            ))
+        return sorted(items, key=lambda q: q.id)
+
+    def _set_agent_login(self, user_id: str, queue_id: str, agent_id: str, logged_in: bool):
+        action = "login" if logged_in else "logout"
+        try:
+            r = self._ns("PATCH", user_id, f"/callqueues/{queue_id}/agents/{quote(agent_id, safe='')}/{action}")
+        except requests.RequestException as e:
+            logging.warning(f"Could not send the agent {action} to NetSapiens: {e}")
+            raise_webtrit_error(500, error_message=f"NetSapiens did not take the agent {action}",
+                                extra_error_code="external_api_issue")
+        if r.status_code == 404:
+            raise_webtrit_error(404, error_message=f"The user is not an agent of a call queue with such id: {queue_id}",
+                                extra_error_code="call_queue_not_found")
+        if r.status_code >= 400:
+            raise_webtrit_error(500, error_message=f"NetSapiens refused the agent {action}: HTTP {r.status_code}",
+                                extra_error_code="external_api_issue")
+
+    def retrieve_call_queues(self, session: SessionInfo, user: UserInfo) -> UserCallQueuesResponse:
+        """The call queues the user (or one of its devices) is an agent of. Empty when the user
+        is not an agent of any queue, which hides the feature in the app"""
+        user_id = self._id(session.user_id)
+        _, domain = self.split_uid(user_id)
+        queues, agents = self._call_queue_rows(user_id)
+        return UserCallQueuesResponse(items=self._build_call_queues(domain, queues, agents, self._agent_ids(user_id)))
+
+    def set_call_queue_login(self, session: SessionInfo, user: UserInfo,
+                             queue_id: str, logged_in: bool) -> CallQueue:
+        """Logs every agent row of the user in the queue in or out"""
+        user_id = self._id(session.user_id)
+        _, domain = self.split_uid(user_id)
+        queues, agents = self._call_queue_rows(user_id, fresh=True)
+        mine = self._agent_ids(user_id, strict=True)
+        own = [row for row in agents if str(row.get("callqueue")) == str(queue_id) and self._agent_key(row) in mine]
+        if not own:
+            raise_webtrit_error(404, error_message=f"The user is not an agent of a call queue with such id: {queue_id}",
+                                extra_error_code="call_queue_not_found")
+        for row in own:
+            self._set_agent_login(user_id, str(queue_id), row["callqueue-agent-id"], logged_in)
+            self._expect_login(domain, str(queue_id), row, logged_in)
+        items = self._build_call_queues(domain, queues, agents, mine)
+        return next(q for q in items if q.id == str(queue_id))
+
+    def set_all_call_queues_login(self, session: SessionInfo, user: UserInfo,
+                                  logged_in: bool) -> UserCallQueuesResponse:
+        """One request per agent id of the user ("all" queues), not one per queue"""
+        user_id = self._id(session.user_id)
+        _, domain = self.split_uid(user_id)
+        queues, agents = self._call_queue_rows(user_id, fresh=True)
+        mine = self._agent_ids(user_id, strict=True)
+        own = [row for row in agents if self._agent_key(row) in mine]
+        for agent_id in sorted({row["callqueue-agent-id"] for row in own}):
+            self._set_agent_login(user_id, "all", agent_id, logged_in)
+            for row in own:
+                if row["callqueue-agent-id"] == agent_id:
+                    self._expect_login(domain, str(row.get("callqueue")), row, logged_in)
+        return UserCallQueuesResponse(items=self._build_call_queues(domain, queues, agents, mine))
 
     # ------------------------------------------------------------------ mapping
     def netsapiens_to_webtrit_obj(self, ext: dict, produce_user_info=True,
@@ -1150,6 +1436,20 @@ class NetsapiensAdapter(BSSAdapter):
 
         return ConnectStatus.error
 
+    # Where NetSapiens ends a call its mailbox took: the greeting (SpeakAccount, played by the
+    # media server sip:nms@<core>) and the recording (VMail, sip:record-vmail@<domain>)
+    VOICEMAIL_TERM_TO = {"vmail", "speakaccount"}
+    VOICEMAIL_TERM_MATCH = ("sip:record-vmail@", "sip:nms@")
+
+    @classmethod
+    def _answered_by_voicemail(cls, cdr: dict, me: Optional[str] = None) -> bool:
+        """The mailbox took the call - and when `me` is known, `me`'s own mailbox"""
+        term_user = cdr.get("call-term-user")
+        if me is not None and term_user is not None and str(term_user) != str(me):
+            return False
+        return (str(cdr.get("call-term-to-uri") or "").lower() in cls.VOICEMAIL_TERM_TO
+                or str(cdr.get("call-term-match-uri") or "").startswith(cls.VOICEMAIL_TERM_MATCH))
+
     def netsapiens_to_webtrit_cdr(self, cdr: dict, me: Optional[str] = None) -> CDRInfo:
         """Convert a NetSapiens CDR into a WebTrit one, as seen by the user `me` (extension number).
 
@@ -1168,11 +1468,24 @@ class NetsapiensAdapter(BSSAdapter):
 
         caller = str(cdr.get("call-orig-user") or cdr.get("call-orig-from-user") or cdr.get("call-orig-caller-id") or "")
         callee = str(cdr.get("call-orig-to-user") or cdr.get("call-orig-request-user") or "")
+        # NetSapiens marks the leg a call was transferred to with an "X" in front of the user
+        reached = {str(cdr.get(k)) for k in ("call-term-user", "call-through-user") if cdr.get(k)}
+        if callee[:1] == "X" and (callee[1:] in reached or callee[1:].isdigit()):
+            callee = callee[1:]
         if me is not None:
             incoming = caller != str(me)
         else:
             incoming = cdr.get("call-direction") == 1
         answered = bool(cdr.get("call-answer-datetime")) and talk > 0
+        if incoming and answered and self._answered_by_voicemail(cdr, me):
+            # the user's own mailbox took it: for the user it is a missed call, which rang
+            # from the start of the call, not from when the mailbox picked up
+            answered, talk = False, 0
+            try:
+                x = cdr.get("call-batch-start-datetime")
+                start = datetime.fromisoformat(x) if x else start
+            except (ValueError, TypeError):
+                pass
         reason = cdr.get("call-disconnect-reason-text") or ""
         if answered:
             status = ConnectStatus.accepted

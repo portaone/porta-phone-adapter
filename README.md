@@ -292,16 +292,27 @@ named `1001wt` registers but never gets an incoming call. Use a one-letter
 **Numbers.** The user's main number is the first DID routed to the user in
 `/phonenumbers` (E.164), else the extension; Core finds users by it, for example for
 `/user/notifications`. A DID routed "to user" without the domain as its host goes
-straight to voicemail on NetSapiens.
+straight to voicemail on NetSapiens. Contacts carry their DIDs the same way (the first as the main
+number), so a colleague who calls from a DID is found among them; on a domain whose DIDs are
+routed that way, calling a contact's main number reaches the colleague's voicemail, while the
+extension, which contacts still carry, rings them. In the call history, an
+incoming call the user's own mailbox took (`VMail`, or `SpeakAccount` when the caller hung
+up during the greeting) is missed, timed from when it started ringing; the "X" NetSapiens
+puts in front of the user a call was transferred to is dropped from the number.
 
 **Voicemail** stays on NetSapiens: the `new` folder is unheard, `save` is heard; marking a
 message heard moves it to `save` and cannot be undone; deleting moves it to NetSapiens'
 trash. **Call recordings** are looked up by call ID for the answered calls of a history
-page. NetSapiens stores them as GSM 6.10 WAV, which browsers cannot play; when `ffmpeg` is
-installed in the image the adapter re-encodes them to PCM WAV. A recording is not
-available for a minute or two after the call. Forwarding a voicemail to a colleague makes
-Core keep an mp3 copy; NetSapiens serves only WAV, so forwarding also needs `ffmpeg`
-(without it the adapter refuses mp3 and the forward fails).
+page. NetSapiens stores them as GSM 6.10 WAV, which browsers cannot play; the adapter
+re-encodes them to PCM WAV with `sox`, installed in the image. A recording is not
+available for a minute or two after the call. Forwarding a voicemail to a colleague is
+NetSapiens' own: the adapter advertises `voicemailForwardAdaptee`, Core hands the forward to
+`POST /user/voicemails/{id}/forward`, and the message lands as a new one in the recipient's
+mailbox, on every device and in the NetSapiens portal. NetSapiens forwards only a saved
+message, so forwarding an unheard one marks it heard. Without voicemail, or with the forward
+switched off, the adaptee forward goes too. Where Core keeps its own mp3 copy instead (an
+older Core), NetSapiens serves only WAV and the adapter makes the mp3 with `sox`. A heard
+message cannot be made unheard again on NetSapiens: the adapter refuses that with 422.
 
 **Capabilities.** Besides the PBX-backed ones (history, contacts, voicemail, recordings)
 the adapter advertises the features Core provides on its own: chat
@@ -313,7 +324,21 @@ PBX over SIP for line state (`sipDialogs`, BLF) and for the voicemail indicator
 (`sipMwi`); NetSapiens answers both. `sipPresence` is not offered: NetSapiens refuses a
 presence PUBLISH (403). Each one can be switched off with the usual
 `CAPABILITIES_<NAME>=false` (e.g. `CAPABILITIES_SIP_DIALOGS`). The sign-in capabilities
-follow the settings above. Not supported: OTP sign-in, SMS, call center, transcription.
+follow the settings above. Not supported: OTP sign-in, SMS, transcription.
+
+**Call queues** (`callCenter`, on by default) list the NetSapiens call queues the user is
+an agent of, as the user itself (`1001@domain`) or through one of its devices
+(`sip:1001a@domain`), with the agents logged in and the callers waiting. An agent whose
+availability is `automatic` (or `offnet-automatic`) is logged in; `manual` is logged out,
+though NetSapiens may still offer it a single call, and so is `disabled`. Logging in or
+out changes every agent entry of the user in the queue, or with "all queues" one request
+per entry. NetSapiens applies the change a second or two after it accepted it, so the
+answer, and every read of the list until NetSapiens shows the change (10 s at most), give
+the state asked for. The queues and agents of a domain are read once every 5 s for all its
+users, one read at a time, as the apps poll the list while its screen is open. A user who
+is not an agent gets an empty list, which hides the screen; so does a domain key that may
+not read the queues (logged). When the user's devices cannot be read, the list shows the
+queues of the user itself and a change is refused.
 
 ## Outbound connection pool (PortaSwitch)
 
