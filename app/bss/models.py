@@ -792,7 +792,7 @@ class UserInfoShowResponse(BaseModel):
     numbers: Numbers
     sip: SipInfo
     status: Optional[Status] = Field(
-        "active",
+        Status.active,
         description="The user's account status.\n\n* `active`, the user is in an active state and has full access to all functionality\n  (this is the default value and will be assumed if this property is not specified)\n* `limited`, indicates a condition of restricted functionality access\n  (while sign-in and API calls may be allowed, call capabilities could\n  be partially or fully restricted)\n* `blocked`, denotes a state in which the user is blocked, and as a result,\n  client applications won't be able to sign in and will be signed out if\n  previously signed in\n  (API calls might be partially available, but call capabilities are fully\n  restricted)\n\nNote that the number of possible values may be expanded in the future.\n",
     )
     time_zone: Optional[str] = Field(

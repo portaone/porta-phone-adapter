@@ -494,6 +494,15 @@ class TestUser:
         assert user.numbers.ext == "1001"
         assert user.numbers.sms == [] and user.numbers.additional == []
 
+    def test_the_user_serializes_without_warnings(self, adapter):
+        session = adapter.autoprovision_session(sso_token())
+        user = adapter.retrieve_user(session, UserInfo(user_id=f"1001@{DOMAIN}"))
+        with warnings.catch_warnings():
+            # a field left at a default of the wrong type serializes, with a warning per request
+            warnings.simplefilter("error")
+            dumped = user.model_dump(mode="json")
+        assert dumped["status"] == "active"
+
     def test_the_token_from_sign_in_is_reused(self, adapter, ns):
         session = adapter.autoprovision_session(sso_token())
         adapter.retrieve_calls(session, UserInfo(user_id=f"1001@{DOMAIN}"))
