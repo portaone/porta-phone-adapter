@@ -1,0 +1,29 @@
+[
+ {
+  "accept_agent": "",
+  "address_id": null,
+  "aor": "sip:1003a@pbx.example.com",
+  "aor_user": "1003",
+  "authentication_key": "<redacted>",
+  "auto_ans": "no",
+  "avg_latency": "0.154779",
+  "call_processing_rule": "",
+  "callid_emgr": "[*]",
+  "contact": "sip:1003a@192.0.2.10:32827;transport=udp",
+  "expires": "60",
+  "hostname": "ns.example",
+  "latency": "0.15",
+  "mode": "unregistered_endpoint",
+  "nat_wan": "automatic",
+  "ndperror": "0",
+  "received_from": "192.0.2.10:32827",
+  "registration_expires_time": "2026-11-30 08:18:27",
+  "registration_time": "2026-11-30 08:17:27",
+  "sub_fullname": "Test User",
+  "sub_login": "1003@pbx.example.com",
+  "sub_scope": "Basic User",
+  "subscriber_domain": "pbx.example.com",
+  "subscriber_name": "1003",
+  "user_agent": "Softphone 1.0"
+ }
+]
