@@ -151,6 +151,8 @@ class FakeNetSapiens:
         self.queues_status = 200
         self.failing_agents = set()
         self.unreachable = None
+        # user -> its CDRs, for a user whose history is not CDRS
+        self.cdrs_for = {}
 
     def __call__(self, method, url, timeout=None, headers=None, json=None, **kwargs):
         self.auth.append((url, (headers or {}).get("Authorization")))
@@ -186,7 +188,7 @@ class FakeNetSapiens:
                 return FakeResponse({"code": self.phonenumbers_status}, status_code=self.phonenumbers_status)
             return FakeResponse(PHONENUMBERS)
         if path.endswith("/cdrs"):
-            return FakeResponse(CDRS)
+            return FakeResponse(self.cdrs_for.get(path.split("/users/")[1].split("/")[0], CDRS))
         if "/recordings/" in path:
             if path.endswith("/c1"):
                 return FakeResponse({"call-id": "c1", "call-recording-status": "converted",
@@ -630,6 +632,29 @@ class TestCallHistory:
         content_type, body = adapter.retrieve_call_recording(session, "c1")
         assert content_type == "audio/wav"
         assert b"".join(body) == b"RIFF....WAVE"
+
+    def test_no_recording_of_a_call_of_another_user(self, adapter, ns):
+        # the domain API key would read it under any user: only the user's own calls count
+        ns.cdrs_for["1002"] = [c for c in CDRS if c["call-orig-call-id"] != "c1"]
+        session = adapter.autoprovision_session(sso_token(sub=f"1002@{DOMAIN}"))
+        with pytest.raises(WebTritErrorException) as error:
+            adapter.retrieve_call_recording(session, "c1")
+        assert (error.value.status_code, error.value.code) == (404, "recording_not_found")
+        assert not [u for u, _ in ns.auth if "/recordings/" in u]
+
+    def test_a_call_newer_than_the_history_read_is_found(self, adapter, ns):
+        ns.cdrs_for["1001"] = [c for c in CDRS if c["call-orig-call-id"] != "c1"]
+        session = adapter.autoprovision_session(sso_token())
+        adapter.retrieve_calls(session, UserInfo(user_id=f"1001@{DOMAIN}"))
+        # the call ends after the history page was read: the history is read once more
+        del ns.cdrs_for["1001"]
+        reads = len([u for u, _ in ns.auth if u.split("?")[0].endswith("/cdrs")])
+        content_type, _ = adapter.retrieve_call_recording(session, "c1")
+        assert content_type == "audio/wav"
+        assert len([u for u, _ in ns.auth if u.split("?")[0].endswith("/cdrs")]) == reads + 1
+        # and not again for a call it knows now
+        adapter.retrieve_call_recording(session, "c1")
+        assert len([u for u, _ in ns.auth if u.split("?")[0].endswith("/cdrs")]) == reads + 1
 
 
 class TestVoicemail:

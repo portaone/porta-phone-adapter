@@ -42,6 +42,8 @@ CALL_QUEUES_CACHE_TTL = 5
 # NetSapiens shows an agent log-in or log-out a second or two after it accepted it; until then,
 # and for this long at most, the queue list gives the state asked for
 CALL_QUEUE_APPLY_WINDOW = 10
+# the call ids of a user's recent calls (which recordings it may get), kept this long
+USER_CALLS_TTL = 600
 # availability types of an agent that NetSapiens dispatches calls to; "manual" (logged out,
 # though it may still take a single call) and "disabled" count as logged out
 AGENT_LOGGED_IN = ("automatic", "offnet-automatic")
@@ -434,6 +436,9 @@ class NetsapiensAdapter(BSSAdapter):
         self._agent_ids_cache: Dict[str, tuple] = {}
         # (domain, queue, agent) -> (state asked for, until): changes NetSapiens has yet to show
         self._pending_logins: Dict[tuple, tuple] = {}
+        # user id -> (read at, the call ids of its history)
+        self._user_calls: Dict[str, tuple] = {}
+        self._user_calls_lock = threading.Lock()
 
     @classmethod
     def name(cls) -> str:
@@ -921,6 +926,7 @@ class NetsapiensAdapter(BSSAdapter):
         me, _ = self.split_uid(user.user_id)
 
         cdrs = self.api_client.get_cdrs(user.user_id, start_time=time_from, end_time=time_to) or []
+        self._remember_calls(user.user_id, cdrs)
         items = [self.netsapiens_to_webtrit_cdr(c, me=me) for c in cdrs]
 
         def aware(t):
@@ -962,10 +968,40 @@ class NetsapiensAdapter(BSSAdapter):
         d = d[0] if isinstance(d, list) and d else d
         return d if isinstance(d, dict) and d.get("call-id") else None
 
+    def _remember_calls(self, user_id: str, cdrs) -> None:
+        ids = {str(c.get(k)) for c in cdrs if isinstance(c, dict)
+               for k in ("call-orig-call-id", "call-term-call-id") if c.get(k)}
+        with self._user_calls_lock:
+            read_at, known = self._user_calls.get(user_id, (0.0, set()))
+            if time.monotonic() - read_at >= USER_CALLS_TTL:
+                known = set()
+            self._user_calls[user_id] = (time.monotonic(), known | ids)
+            for uid in [u for u, (t, _) in self._user_calls.items() if time.monotonic() - t >= USER_CALLS_TTL]:
+                del self._user_calls[uid]
+
+    def _user_has_call(self, user_id: str, call_id: str) -> bool:
+        """Whether the call is one of the user's. The domain API key reads the recording of any
+        call of the domain, under any user, so the user's own calls are the check"""
+        def known():
+            with self._user_calls_lock:
+                read_at, ids = self._user_calls.get(user_id, (0.0, set()))
+                return time.monotonic() - read_at < USER_CALLS_TTL and call_id in ids
+
+        if known():
+            return True
+        try:
+            self._remember_calls(user_id, self.api_client.get_cdrs(user_id) or [])
+        except Exception as e:
+            logging.warning(f"Could not read the call history of {user_id}: {e}")
+            return False
+        return known()
+
     def retrieve_call_recording(self, session: SessionInfo, recording_id) -> tuple:
         """The recording of a call, as WAV. NetSapiens keeps it as GSM 6.10, which browsers cannot
         play, so it is re-encoded to PCM with sox."""
         recording_id = self._id(recording_id)
+        if not self._user_has_call(self._id(session.user_id), recording_id):
+            raise_webtrit_error(404, error_message="Recording not found", extra_error_code="recording_not_found")
         rec = self._recording(self._id(session.user_id), recording_id)
         if not rec:
             raise_webtrit_error(404, error_message="Recording not found", extra_error_code="recording_not_found")
