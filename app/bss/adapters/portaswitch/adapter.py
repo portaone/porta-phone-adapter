@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -163,6 +164,23 @@ DEVICE_LIMITS_CACHE_MAX: Final[int] = 10_000
 #: every employee, and the address is the same for all of them.
 CRM_HOST_CACHE_TTL: Final[int] = 300
 
+#: int: Seconds a token PortaBilling confirmed is taken as valid without asking it again.
+#: The token's claims are not signed by anything the adapter can check, so the account
+#: a request acts for comes from PortaBilling, not from the token.
+VERIFIED_TOKEN_TTL: Final[int] = 60
+
+#: int: Upper bound on the confirmed-token cache (one entry per active token).
+VERIFIED_TOKEN_CACHE_MAX: Final[int] = 10000
+
+#: int: The confirmed-token cache drops its expired entries once in this many writes.
+VERIFIED_TOKEN_PURGE_EVERY: Final[int] = 256
+
+#: int: Seconds the office hierarchy of a customer is reused by the contact lookup by id.
+LOOKUP_OFFICES_CACHE_TTL: Final[int] = 300
+
+#: int: Upper bound on that cache (one entry per customer asked about).
+LOOKUP_OFFICES_CACHE_MAX: Final[int] = 1000
+
 #: int: Upper bound on the CRM address cache (one entry per i_customer).
 CRM_HOST_CACHE_MAX: Final[int] = 10_000
 
@@ -311,6 +329,17 @@ async def _gather_limited(coros: List[Awaitable], limit: int = FANOUT_LIMIT,
     return await asyncio.gather(*(_guard(c) for c in coros), return_exceptions=return_exceptions)
 
 
+def _positive_int(value) -> Optional[int]:
+    """An i_account / i_customer as an int, or None when it is not a positive integer."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 class PortaSwitchAdapter(BSSAdapter):
     """Bridges WebTrit Core with PortaSwitch APIs.
 
@@ -445,6 +474,7 @@ class PortaSwitchAdapter(BSSAdapter):
 
         self._init_call_queue_state()
         self._init_contacts_cache_state()
+        self._init_verified_tokens_state()
         self._init_env_email_cache_state()
         self._init_device_limits_cache_state()
         self._init_crm_host_cache_state()
@@ -465,6 +495,17 @@ class PortaSwitchAdapter(BSSAdapter):
         self._call_queue_counters_cache: Dict[int, tuple] = {}
         # One lock per customer so a burst of polls costs one switch request, not N.
         self._call_queue_counters_locks: Dict[int, asyncio.Lock] = {}
+
+    def _init_verified_tokens_state(self) -> None:
+        """Sets up the cache of access tokens PortaBilling confirmed.
+
+        token hash -> (i_account, i_customer, monotonic expiry); a token being confirmed
+        right now has its request in `_verified_tokens_inflight`, which a burst of
+        requests with the same token waits on instead of asking again.
+        """
+        self._verified_tokens: Dict[str, tuple] = {}
+        self._verified_tokens_inflight: Dict[str, asyncio.Future] = {}
+        self._verified_tokens_writes = 0
 
     def _init_contacts_cache_state(self) -> None:
         """Sets up the account-list cache behind contacts (WT-1922).
@@ -886,6 +927,8 @@ class PortaSwitchAdapter(BSSAdapter):
         Raises:
             WebTritErrorException: If the token is invalid, expired, or cannot be verified.
         """
+        # The token is read, not verified: the adapter has no key to check its signature.
+        # It only tells an expired token (so that Core refreshes) from garbage.
         try:
             data = self._account_api.decode_and_verify_access_token_expiration(access_token)
         except ExpiredSignatureError:
@@ -895,25 +938,78 @@ class PortaSwitchAdapter(BSSAdapter):
                 raise session_upgrade_needed_error()
             raise access_token_invalid_error()
 
-        user_id = data.get("i_account")
-        if user_id is None:
-            # Tokens minted via Session/login_to_realm (e.g. an embedded page
-            # logging the account in through the admin realm) carry no i_account
-            # claim, so the JWT alone cannot identify the session owner. Resolve
-            # it server-side via Session/ping, as pre-1.x versions did (WT-1900).
-            try:
-                session_data = await self._account_api.ping(access_token=access_token)
-            except WebTritErrorException as error:
-                if extract_fault_code(error) == "Client.Session.ping.failed_to_process_access_token":
-                    raise access_token_invalid_error()
+        claimed = data.get("i_account")
+        if claimed is not None and not _positive_int(claimed):
+            raise access_token_invalid_error()
 
-                raise error
+        i_account, _ = await self._token_account(access_token, data.get("exp"))
+        if claimed is not None and _positive_int(claimed) != i_account:
+            raise access_token_invalid_error()
 
-            user_id = session_data.get("user_id")
-            if not user_id:
+        return SessionInfo(user_id=UserId(str(i_account)), access_token=AccessToken(access_token))
+
+    async def _token_account(self, access_token: str, exp=None) -> tuple[int, Optional[int]]:
+        """(i_account, i_customer) of the account the token is a session of.
+
+        Asked of PortaBilling with the token itself in the account realm
+        (Account/get_account_info), never taken from the unsigned i_account claim, which
+        anyone can write: a token of another realm (customer, admin) or of no session is
+        refused there. A confirmed token is remembered briefly, and requests that arrive
+        together with the same token wait for one answer.
+        """
+        key = hashlib.sha256(access_token.encode()).hexdigest()
+        cached = self._verified_tokens.get(key)
+        if cached and cached[2] > time.monotonic():
+            return cached[0], cached[1]
+
+        pending = self._verified_tokens_inflight.get(key)
+        if pending is None:
+            pending = asyncio.ensure_future(self._read_token_account(access_token))
+            self._verified_tokens_inflight[key] = pending
+            pending.add_done_callback(lambda _: self._verified_tokens_inflight.pop(key, None))
+        i_account, i_customer = await asyncio.shield(pending)
+
+        ttl = VERIFIED_TOKEN_TTL
+        if isinstance(exp, (int, float)):
+            ttl = max(min(ttl, exp - time.time()), 0)
+        self._remember_verified_token(key, (i_account, i_customer, time.monotonic() + ttl))
+        return i_account, i_customer
+
+    async def _read_token_account(self, access_token: str) -> tuple[int, Optional[int]]:
+        try:
+            account_info = (await self._account_api.get_account_info(access_token)).get("account_info") or {}
+        except WebTritErrorException as error:
+            fault_code = extract_fault_code(error) or ""
+            # A session PortaBilling no longer has (logged out, terminated, expired on its
+            # side, unknown after a failover) is reported as expired, so that Core tries a
+            # refresh first and signs the user out only when that fails too (WT-1814).
+            if error.status_code == 401 or ".Session." in fault_code or "check_auth" in fault_code \
+                    or "session_id_does_not_exist" in fault_code:
+                raise access_token_expired_error()
+            # The token is a session, but not of an account (another realm).
+            if fault_code.startswith("Client.Account."):
                 raise access_token_invalid_error()
+            raise
 
-        return SessionInfo(user_id=UserId(str(user_id)), access_token=AccessToken(access_token))
+        i_account = _positive_int(account_info.get("i_account"))
+        if i_account is None:
+            raise access_token_invalid_error()
+        return i_account, _positive_int(account_info.get("i_customer"))
+
+    def _remember_verified_token(self, key: str, entry: tuple) -> None:
+        cache = self._verified_tokens
+        self._verified_tokens_writes += 1
+        if self._verified_tokens_writes % VERIFIED_TOKEN_PURGE_EVERY == 0 or len(cache) >= VERIFIED_TOKEN_CACHE_MAX:
+            now = time.monotonic()
+            for k in [k for k, value in cache.items() if value[2] <= now]:
+                del cache[k]
+        while len(cache) >= VERIFIED_TOKEN_CACHE_MAX:
+            del cache[next(iter(cache))]
+        cache.pop(key, None)
+        cache[key] = entry
+
+    def _forget_verified_token(self, access_token: str) -> None:
+        self._verified_tokens.pop(hashlib.sha256(access_token.encode()).hexdigest(), None)
 
     async def refresh_session(self, refresh_token: str) -> SessionInfo:
         """Refreshes the PortaSwitch account session.
@@ -973,6 +1069,8 @@ class PortaSwitchAdapter(BSSAdapter):
         Raises:
             WebTritErrorException: If the session cannot be closed.
         """
+        # A token signed out of is not a session any more, also within the cache's minute.
+        self._forget_verified_token(access_token)
         try:
             return (await self._account_api.logout(access_token=access_token))["success"] == 1
 
@@ -1903,11 +2001,120 @@ class PortaSwitchAdapter(BSSAdapter):
         Raises:
             WebTritErrorException: If no account exists with the specified ID.
         """
-        account_info = (await self._admin_api.get_account_info(i_account=int(user_id))).get("account_info")
-        if not account_info:
+        target = _positive_int(user_id)
+        if target is None:
             raise not_found_contact_error(user_id)
 
-        return Serializer.get_contact_info_by_account(account_info, int(user.user_id))
+        access_token = safely_extract_scalar_value(session.access_token)
+        caller = (await self._account_api.get_account_info(access_token)).get("account_info") or {}
+        caller_id = _positive_int(caller.get("i_account"))
+        if caller_id is None:
+            raise not_found_contact_error(user_id)
+        if target == caller_id:
+            return Serializer.get_contact_info_by_account(caller, caller_id)
+
+        # The account is read with the admin token, which sees every customer on the
+        # switch: give it out only when the user's contact list would show it - same
+        # customer or office hierarchy (or a customer the operator added to the contacts),
+        # same selection rules. Anything else is "not found", so its existence is not
+        # revealed either. A few requests whatever the size of the customer: the target
+        # is checked against the rules, the list is not built.
+        account = (await self._admin_api.get_account_info(i_account=target)).get("account_info")
+        if not account or not await self._is_listed_contact(access_token, caller, account):
+            raise not_found_contact_error(user_id)
+
+        return Serializer.get_contact_info_by_account(account, caller_id)
+
+    async def _is_listed_contact(self, access_token: str, caller: dict, account: dict) -> bool:
+        """Whether retrieve_contacts would list the account for the caller."""
+        caller_customer = _positive_int(caller.get("i_customer"))
+        target_customer = _positive_int(account.get("i_customer"))
+        if caller_customer is None or target_customer is None:
+            return False
+        main_i_customer, offices = await self._office_ids_for_lookup(caller_customer)
+        allowed = {int(c) for c in offices}
+        allowed |= {
+            n for n in (_positive_int(c) for c in self._portaswitch_settings.CONTACTS_SELECTING_CUSTOMER_IDS) if n
+        }
+        if target_customer not in allowed:
+            return False
+
+        is_hierarchy = len(offices) > 1
+        target = int(account["i_account"])
+        mode = self._portaswitch_settings.CONTACTS_SELECTING
+        if mode in (PortaSwitchContactsSelectingMode.PHONEBOOK, PortaSwitchContactsSelectingMode.PHONE_DIRECTORY):
+            # Listed only through an entry of the user's phonebook or phone directory
+            numbers = await self._listed_entry_numbers(access_token, mode)
+            aliases = account.get("alias_list")
+            if aliases is None:
+                # get_account_info leaves the aliases out; the list row carries them
+                rows = (await self._admin_api.get_account_list(
+                    target_customer, get_total=False, id=account.get("id")
+                )).get("account_list") or []
+                aliases = rows[0].get("alias_list") or [] if rows else []
+            own = {str(account.get("id") or "").replace("+", "")}
+            own |= {str(alias.get("id") or "").replace("+", "") for alias in aliases}
+            return bool((own - {""}) & numbers)
+
+        if mode == PortaSwitchContactsSelectingMode.EXTENSIONS:
+            allowed_types = {t.value for t in self._portaswitch_settings.CONTACTS_SELECTING_EXTENSION_TYPES}
+            extensions = (await self._admin_api.get_extensions_list(
+                main_i_customer, get_main_office_extensions=is_hierarchy
+            ))["extensions_list"]
+            return any(ext.get("i_account") == target and ext.get("type") in allowed_types for ext in extensions)
+
+        # ACCOUNTS, as retrieve_contacts filters the account list
+        if account.get("status") == "blocked" or account.get("blocked") in ("Y", 1, True):
+            return False
+        if PortaSwitchDualVersionSystem(account.get("dual_version_system")) == PortaSwitchDualVersionSystem.SOURCE:
+            return False
+        if not self._portaswitch_settings.CONTACTS_SKIP_WITHOUT_EXTENSION or account.get("extension_id"):
+            return True
+        if not is_hierarchy:
+            return False
+        extensions = (await self._admin_api.get_extensions_list(
+            main_i_customer, get_main_office_extensions=True
+        ))["extensions_list"]
+        return any(ext.get("i_account") == target for ext in extensions)
+
+    async def _office_ids_for_lookup(self, i_customer: int) -> tuple[int, list[int]]:
+        """_get_office_customer_ids, remembered for a few minutes for the contact lookup by
+        id: an office hierarchy changes rarely, and resolving it costs requests."""
+        cache = getattr(self, "_lookup_offices_cache", None)
+        if cache is None:
+            cache = self._lookup_offices_cache = {}
+        now = time.monotonic()
+        cached = cache.get(i_customer)
+        if cached and cached[0] > now:
+            return cached[1]
+        result = await self._get_office_customer_ids(i_customer)
+        if len(cache) >= LOOKUP_OFFICES_CACHE_MAX:
+            for k in [k for k, (until, _) in cache.items() if until <= now] or [next(iter(cache))]:
+                del cache[k]
+        cache[i_customer] = (now + LOOKUP_OFFICES_CACHE_TTL, result)
+        return result
+
+    async def _listed_entry_numbers(self, access_token: str, mode) -> set[str]:
+        """The numbers of the user's own phonebook or phone directory entries."""
+        numbers: set[str] = set()
+        if mode == PortaSwitchContactsSelectingMode.PHONEBOOK:
+            page, batch = 1, 1000
+            while True:
+                rows = (await self._account_api.get_phonebook_list(access_token, page, batch)).get(
+                    "phonebook_rec_list", [])
+                numbers |= {str(r.get("phone_number") or "").replace("+", "") for r in rows}
+                if len(rows) < batch:
+                    break
+                page += 1
+        else:
+            directories = (await self._account_api.get_phone_directory_list(access_token, 1, 100))[
+                "phone_directory_list"]
+            for directory in directories:
+                info = (await self._account_api.get_phone_directory_info(
+                    access_token, directory["i_ua_config_directory"], 1, 10_000
+                ))["phone_directory_info"]
+                numbers |= {str(r.get("office_number") or "").replace("+", "") for r in info["directory_records"]}
+        return numbers - {""}
 
     def _call_history_range(
             self, time_from: datetime | None, time_to: datetime | None, time_floor: datetime | None = None
