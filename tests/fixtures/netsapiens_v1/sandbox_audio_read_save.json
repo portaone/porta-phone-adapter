@@ -1,0 +1,42 @@
+{
+ "vm-20261130081218040625-11300fc82a2aebd62830c268aacfcd7e.wav": {
+  "FromHost": "pbx.example.com",
+  "FromName": "Test User",
+  "FromUser": "1004",
+  "NmsAni": "1004a",
+  "NmsRecDuration": "12",
+  "NmsRecStartTime": "2026-11-30 08:12:27",
+  "RecordTime": "2026-11-30 08:12:43",
+  "TimeZone": "US/Pacific",
+  "filedate": "2026-11-30 08:12:43",
+  "filename": "vm-20261130081218040625-11300fc82a2aebd62830c268aacfcd7e.wav",
+  "filesize": "87.54 KB",
+  "index": "vm-20261130081218040625-11300fc82a2aebd62830c268aacfcd7e",
+  "length": "11",
+  "moh_script": "",
+  "remotepath": "https://ns.example/ns-api/?object=audio&action=play&domain=pbx.example.com&user=1003&type=vmail&time=x&auth=x&file=vm-20261130081218040625-11300fc82a2aebd62830c268aacfcd7e.wav",
+  "source_type": "",
+  "voice_id": "",
+  "voice_language": ""
+ },
+ "vm-20261130081519040857-11300fc82a2aebd62830c268aacfcd7e.wav": {
+  "FromHost": "pbx.example.com",
+  "FromName": "Test User",
+  "FromUser": "1004",
+  "NmsAni": "1004a",
+  "NmsRecDuration": "11",
+  "NmsRecStartTime": "2026-11-30 08:15:28",
+  "RecordTime": "2026-11-30 08:15:43",
+  "TimeZone": "US/Pacific",
+  "filedate": "2026-11-30 08:15:43",
+  "filename": "vm-20261130081519040857-11300fc82a2aebd62830c268aacfcd7e.wav",
+  "filesize": "83.64 KB",
+  "index": "vm-20261130081519040857-11300fc82a2aebd62830c268aacfcd7e",
+  "length": "11",
+  "moh_script": "",
+  "remotepath": "https://ns.example/ns-api/?object=audio&action=play&domain=pbx.example.com&user=1003&type=vmail&time=x&auth=x&file=vm-20261130081519040857-11300fc82a2aebd62830c268aacfcd7e.wav",
+  "source_type": "",
+  "voice_id": "",
+  "voice_language": ""
+ }
+}

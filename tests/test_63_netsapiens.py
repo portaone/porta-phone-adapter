@@ -162,6 +162,12 @@ class FakeNetSapiens:
             if json["user"] in self.refused_users:
                 return FakeResponse({"code": 403, "message": "Permission denied"}, status_code=403)
             return FakeResponse({"token": ns_token(json["user"]), "refresh": ns_token(json["user"], "refresh")})
+        user_path = path.removeprefix(f"/domains/{DOMAIN}/users/")
+        if method == "GET" and path.startswith(f"/domains/{DOMAIN}/users/") and "/" not in user_path:
+            # the users of the domain: 1099 has a full mailbox, 1097 a forward NetSapiens refuses
+            if user_path in ("1000", "1001", "1002", "1003", "1097", "1099"):
+                return FakeResponse({"user": user_path, "domain": DOMAIN})
+            return FakeResponse({"code": 404, "message": "Resource not found."}, status_code=404)
         if path == "/domains/~/users/~":
             # NetSapiens checks the signature of the token and says whose it is
             token = (headers or {}).get("Authorization", "").removeprefix("Bearer ")
@@ -751,6 +757,28 @@ class TestVoicemail:
         with pytest.raises(WebTritErrorException) as error:
             adapter.forward_voicemail_message(session, "vm-1.wav", f"1098@{DOMAIN}")
         assert (error.value.status_code, error.value.code) == (404, "recipient_not_found")
+
+    def test_no_sip_password_in_the_missing_device_error(self, adapter, ns):
+        adapter.clients[DOMAIN].device_filter = "z"
+        session = adapter.autoprovision_session(sso_token())
+        with pytest.raises(WebTritErrorException) as error:
+            adapter.retrieve_user(session, UserInfo(user_id=f"1001@{DOMAIN}"))
+        assert error.value.status_code == 422
+        assert "1001a" in error.value.error_message and "sip-secret" not in error.value.error_message
+
+    def test_a_short_domain_is_unknown_on_api_v2(self, monkeypatch, ns):
+        adapter = make_adapter(monkeypatch, oauth=True)
+        with pytest.raises(WebTritErrorException) as error:
+            adapter.authenticate(ExtendedUserInfo(user_id="N/A", login="1001@northwind", tenant_id="default"), "x")
+        assert error.value.status_code == 422
+
+    def test_an_unknown_recipient_is_not_found_before_anything_happens(self, adapter, ns):
+        # NetSapiens would answer 507 "Insufficient storage" for it, as for a full mailbox
+        session = adapter.autoprovision_session(sso_token())
+        with pytest.raises(WebTritErrorException) as error:
+            adapter.forward_voicemail_message(session, "vm-1.wav", f"9999@{DOMAIN}")
+        assert (error.value.status_code, error.value.code) == (404, "recipient_not_found")
+        assert ns.forwarded == [] and ns.moved == []
 
     def test_a_save_that_fails_is_reported_and_nothing_is_forwarded(self, adapter, ns):
         session = adapter.autoprovision_session(sso_token())

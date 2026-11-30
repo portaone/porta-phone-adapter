@@ -1,0 +1,32 @@
+[
+ {
+  "call_id": "E9pB98ntlWmNPsaMQIaJh8Q6",
+  "case_id": "*@pbx.example.com",
+  "duration": "29",
+  "file_3": "",
+  "geo_id": "na",
+  "service_id_3": "",
+  "size": "0",
+  "size_3": "0",
+  "status": "converted",
+  "time": "2026-11-30 11:48:36",
+  "time_close": "2026-11-30 07:29:06",
+  "time_open": "2026-11-30 07:28:37",
+  "url": "https://ns.example/ns-api/?object=recording&action=play&accel=sip:nms@ns.example&casid=*@pbx.example.com&cccid=13E6&calid=E9pB98ntlWmNPsaMQIaJh8Q6&uid=ns.example&time=x&auth=x"
+ },
+ {
+  "call_id": "E9pB98ntlWmNPsaMQIaJh8Q6",
+  "case_id": "1003@pbx.example.com",
+  "duration": "29",
+  "file_3": "",
+  "geo_id": "na",
+  "service_id_3": "",
+  "size": "0",
+  "size_3": "0",
+  "status": "converted",
+  "time": "2026-11-30 11:48:36",
+  "time_close": "2026-11-30 07:29:06",
+  "time_open": "2026-11-30 07:28:37",
+  "url": "https://ns.example/ns-api/?object=recording&action=play&accel=sip:nms@ns.example&casid=1003@pbx.example.com&cccid=13E6&calid=E9pB98ntlWmNPsaMQIaJh8Q6&uid=ns.example&time=x&auth=x"
+ }
+]
