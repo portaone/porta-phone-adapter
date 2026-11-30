@@ -53,6 +53,24 @@
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "31fad69c_716c58a0",
+        "filename": "app/bss/adapters/portaswitch/adapter.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 1572,
+      "author": {
+        "id": 833
+      },
+      "writtenOn": "2026-11-30T11:17:37Z",
+      "side": 1,
+      "message": "Added to the commit message, and the second point to the README as well.\n\nCold: the first search on a process with no cached directory reads it first, one request per office. On our stands that was 419 requests and 7.3 to 7.5 s for 416 offices, and 25.6 s on a slow VM; your 10.6 s fits in between. It happens after a restart or an hour without contacts requests from the hierarchy, and the offices read before a deadline stay cached, so a retry goes on from there.\n\nWithout the cache: a search still costs five requests per office for every keystroke, so a customer with a hierarchy needs the cache on. Only the lookup by number is cheaper without it.",
+      "parentUuid": "17b27a31_f9bef651",
+      "revId": "a06c8e339b17106025897376669d779e236d3f9e",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "aeef887e_97c57711",
@@ -66,6 +84,24 @@
       "writtenOn": "2026-11-27T20:37:42Z",
       "side": 1,
       "message": "`setdefault` keeps only the first account per number, and a number found in the cache is no longer sent to the switch. If a number is both one account\u0027s extension and another\u0027s main number or alias, the lookup used to return both and now returns one. Please keep all matches, e.g. `found.setdefault(number, []).append(account)`.",
+      "revId": "a06c8e339b17106025897376669d779e236d3f9e",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "ce5f4b8d_a83f1c25",
+        "filename": "app/bss/adapters/portaswitch/adapter.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 3551,
+      "author": {
+        "id": 833
+      },
+      "writtenOn": "2026-11-30T11:17:37Z",
+      "side": 1,
+      "message": "Done: the cache now keeps every account a number belongs to, and the lookup returns both. Tests cover a number that is one account\u0027s extension and another\u0027s main number or alias, on the switch and from the cache.\n\nOne more case of the same kind is closed as well: a number is answered from the cache only when all offices of the group are cached. With a partly cached group it goes to the switch as before, so an office that is not read yet cannot hide the second account.\n\nWhat remains: an account created or renumbered after the last read of its office is found by number only after the next read, which is the same delay the contact list has. Asking the switch for every cached number would remove it, at the cost of the request the cache saves.",
+      "parentUuid": "aeef887e_97c57711",
       "revId": "a06c8e339b17106025897376669d779e236d3f9e",
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     }
