@@ -242,7 +242,7 @@ with that domain's API key. Users are `<extension>@<domain>`.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `NETSAPIENS_CLIENTS` | yes¹ | — | JSON list, one entry per domain: `domain`, `api_server` (e.g. `https://ns-api.com`), `api_key`, `device_filter`, `default_sip_outbound_proxy`, `default_sip_port`; `client_id` / `client_secret` only for the password sign-in |
+| `NETSAPIENS_CLIENTS` | yes¹ | — | JSON list, one entry per domain: `domain`, `api_server` (e.g. `https://ns-api.com`), `api_key`, `device_filter`, `default_sip_outbound_proxy`, `default_sip_port`; `client_id` / `client_secret` only for the password sign-in; `api_version` (`v2`, default, or `v1`); `service_username` / `service_password` (API v1 without an API key); `create_device` (`false`); `domain_suffix` (API v1 entry `*` only). An API v1 entry with `domain` `*` serves every domain ending with its `domain_suffix` |
 | `NETSAPIENS_CLIENTS_FIRESTORE` | yes¹ | — | Firestore collection holding the same entries, instead of `NETSAPIENS_CLIENTS` |
 | `SECRET_KEY_BASE` | yes | — | Signs the refresh tokens of the sessions. Without it a session ends when its NetSapiens token expires (4 hours), and changing it signs everyone out at their next refresh |
 | `SESSIONS_REFRESH_EXPIRATION` | no | `8760` | Hours a refresh token stays valid; each refresh issues a new one |
@@ -254,6 +254,7 @@ with that domain's API key. Users are `<extension>@<domain>`.
 | `NETSAPIENS_TAB_TOKEN_ISSUER` | no | `portadialer` | `iss` of the tab tokens |
 | `NETSAPIENS_TAB_TOKEN_AUDIENCE` | no | the SSO issuer | `aud` of the tab tokens |
 | `NETSAPIENS_TAB_TOKEN_TTL` | no | `600` | Lifetime of a tab token, seconds; the app asks for a new one when it expires |
+| `NETSAPIENS_ACCESS_TOKEN_TTL` | no | `3600` | API v1 only: lifetime of the access token the adapter signs, seconds |
 
 ¹ One of the two.
 
@@ -278,12 +279,45 @@ the refresh token is signed by the adapter (`SECRET_KEY_BASE`): a refresh mints 
 delegated token with the domain API key, which NetSapiens refuses for a user who no longer
 exists. Signing out forgets the token in the adapter; NetSapiens ends it at its expiry.
 
+**API v1.** NetSapiens systems older than v44 (e.g. 42.x) have no API v2. With
+`api_version` `v1` the adapter reaches them through API v1 (`POST /ns-api/` with form
+fields `object` / `action`) and maps the answers to what it reads from API v2, so every
+feature works the same way (`bss/adapters/netsapiens_v1.py`). The differences:
+
+- *Credential.* The entry's `api_key`, or, where the provider gives none, a service
+  account: `client_id` / `client_secret` and `service_username` / `service_password` of a
+  user of Office Manager scope (one domain) or Reseller scope (with `domain` `*` and
+  `domain_suffix`, e.g. `.24981.service`, the reseller's domains). The adapter signs that
+  user in with the OAuth password grant (`/ns-api/oauth2/token/`), refreshes the token
+  before it ends, and signs in again when NetSapiens drops it, at most once per 10 s so a
+  burst of refusals is not a burst of sign-ins. The OAuth client can sign in users of
+  other domains too: only users of the entry's domains are accepted, and of the service
+  account's reseller (`territory`) when it is known.
+- *Sessions.* API v1 has no token that acts for a user without its password, so the
+  access token Core gets is signed by the adapter (`SECRET_KEY_BASE`, required), valid for
+  `NETSAPIENS_ACCESS_TOKEN_TTL`; NetSapiens is reached with the service credential. The
+  password sign-in still checks the password at NetSapiens, and a refresh first checks
+  that NetSapiens still has the user (and that its `account_status` is not a locked or
+  disabled one). Users of some systems sign in with a short domain (`101@ALD2002328`)
+  while NetSapiens knows them by the full one (`ALD2002328.24981.service`): the adapter
+  keeps the full one, from the token or from the one entry whose domain the short one
+  starts (not for an entry `*`, nor on API v2, where domains match exactly).
+- *Rate limits.* NetSapiens limits requests per OAuth client (90 per minute, 2700 per hour
+  on SkySwitch). A 429 is retried twice after the wait NetSapiens asks for (5 s at most);
+  on API v2 for the requests made with the API key. On v1 the domain's users, devices and
+  DIDs are read once per 30 s for all its users. v1 finds a recording only by its call id,
+  one request per call, and only for a call of the user's own history: a history page
+  looks up 10 calls it does not know yet, the others show their recording on a later
+  read; a lookup is kept for two minutes (30 s when none).
+
 **API key.** One per domain. Office Manager scope limited to the domain is enough, with
 the models `device, subscriber, contact, cdr, cdr2, voicemail, audio, recording,
 phonenumber, oauth`. Write access is used only for voicemail (mark heard, delete). Limit
 the key to the adapter's addresses.
 
 **Device.** The app registers as the user's device whose name ends with `device_filter`.
+With `create_device` the adapter creates it (`<extension><device_filter>`, a random SIP
+password) when the user has none, which needs write access to devices.
 NetSapiens rings a user's devices only when the device is named `<extension>`,
 `<extension>` plus one letter (`1001a`) or one of its own suffixes (`1001wp`): a device
 named `1001wt` registers but never gets an incoming call. Use a one-letter
@@ -309,7 +343,9 @@ available for a minute or two after the call. Forwarding a voicemail to a collea
 NetSapiens' own: the adapter advertises `voicemailForwardAdaptee`, Core hands the forward to
 `POST /user/voicemails/{id}/forward`, and the message lands as a new one in the recipient's
 mailbox, on every device and in the NetSapiens portal. NetSapiens forwards only a saved
-message, so forwarding an unheard one marks it heard. Without voicemail, or with the forward
+message, so forwarding an unheard one marks it heard. NetSapiens answers a full mailbox and
+an unknown recipient alike (507 "Insufficient storage"), so the adapter looks the recipient
+up first: an unknown one is `recipient_not_found`, a full mailbox `recipient_mailbox_full`. Without voicemail, or with the forward
 switched off, the adaptee forward goes too. Where Core keeps its own mp3 copy instead (an
 older Core), NetSapiens serves only WAV and the adapter makes the mp3 with `sox`. A heard
 message cannot be made unheard again on NetSapiens: the adapter refuses that with 422.
