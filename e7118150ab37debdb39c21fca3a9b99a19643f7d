@@ -53,6 +53,24 @@
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "3be31fe4_7dd8284a",
+        "filename": "app/bss/adapters/portaswitch/adapter.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 238,
+      "author": {
+        "id": 833
+      },
+      "writtenOn": "2026-11-30T11:17:31Z",
+      "side": 1,
+      "message": "Done: PORTASWITCH_OFFICE_HIERARCHY_CACHE_TTL, 600 by default, with a row in the README. An empty or invalid value falls back to 600. 0 reads the hierarchy on every request while the account lists stay cached, so there is a way to remove the delay for one customer. As before it applies only with PORTASWITCH_CONTACTS_CACHE_TTL above 0.\n\nOne note on the use case: the cache is in memory, so changing the variable restarts the pod, and the restart itself empties the cache. The setting gives a standing value per deployment rather than a way to speed up one move of a branch.\n\nThe Add-on Mart chart has to pass the new value through; I will send that separately.",
+      "parentUuid": "6d162bc9_86e03dea",
+      "revId": "e7118150ab37debdb39c21fca3a9b99a19643f7d",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "1c274aee_2a3889be",
@@ -66,6 +84,24 @@
       "writtenOn": "2026-11-27T20:37:40Z",
       "side": 1,
       "message": "`_office_hierarchy_locks` grows with every key ever looked up, and the `OFFICE_HIERARCHY_CACHE_MAX` eviction doesn\u0027t touch it. Please drop the lock together with the evicted entry, or pop it after the read when nobody is waiting on it.",
+      "revId": "e7118150ab37debdb39c21fca3a9b99a19643f7d",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "80fe698d_f91551fb",
+        "filename": "app/bss/adapters/portaswitch/adapter.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 507,
+      "author": {
+        "id": 833
+      },
+      "writtenOn": "2026-11-30T11:17:31Z",
+      "side": 1,
+      "message": "Done, the first way: the lock is dropped with the evicted entry unless it is held, as _evict_accounts_over_limit does for the account locks. Two tests cover it.\n\nNot the second way: a lock removed after the read while others still wait on it lets a new request create another lock and read in parallel, and asyncio.Lock has no public way to ask whether anybody waits.\n\nA lock left by a failed read has no entry to be evicted with. It stays until the customer is asked about again and its entry is evicted in its turn.",
+      "parentUuid": "1c274aee_2a3889be",
       "revId": "e7118150ab37debdb39c21fca3a9b99a19643f7d",
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     }
