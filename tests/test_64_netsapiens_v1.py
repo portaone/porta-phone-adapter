@@ -280,6 +280,9 @@ class TestMapping:
 
 
 class TestUser:
+    def test_colleagues_are_called_on_the_extension(self, adapter):
+        assert netsapiens.Capabilities.dial_colleagues_on_extension in set(adapter.get_capabilities())
+
     def test_sip_account_dids_and_names(self, adapter):
         session, user = session_of(adapter, "1001")
         end_user = adapter.retrieve_user(session, user)
