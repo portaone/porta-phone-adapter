@@ -159,6 +159,7 @@ class BSSAdapter(SessionManagement, OTPHandler,
         VOICEMAIL_TRASH=dict(default=True, option=Capabilities.voicemail_trash),
         VOICEMAIL_FORWARD=dict(default=True, option=Capabilities.voicemail_forward),
         SESSION_AUTO_TERMINATE=dict(default=True, option=Capabilities.session_auto_terminate),
+        DIAL_COLLEAGUES_ON_EXTENSION=dict(default=False, option=Capabilities.dial_colleagues_on_extension),
     )
     # Capabilities that only mean anything alongside another one. Advertising
     # `voicemailSave` on a deployment whose voicemail screen is switched off would

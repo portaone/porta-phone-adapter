@@ -547,13 +547,18 @@ class NetsapiensAdapter(BSSAdapter):
         Capabilities.sip_mwi,
         # NetSapiens call queues: the agent logs in to and out of them
         Capabilities.call_center,
+        # A colleague's main number is a DID, and NetSapiens routes a call to a DID like an
+        # external one, dropping the video of a call that starts with it: Core is asked to
+        # call a colleague on the extension instead
+        Capabilities.dial_colleagues_on_extension,
     ]
     # on unless switched off: the base defaults keep most of them off
     CONFIG_CAPABILITIES_OPTIONS = {
         **BSSAdapter.CONFIG_CAPABILITIES_OPTIONS,
         **{name: dict(BSSAdapter.CONFIG_CAPABILITIES_OPTIONS[name], default=True)
            for name in ("AUTO_PROVISION", "CUSTOM_METHODS", "CDRS", "RECORDINGS", "VOICEMAIL",
-                        "NOTIFICATIONS", "NOTIFICATIONS_PUSH", "CONFERENCE", "CALL_CENTER")},
+                        "NOTIFICATIONS", "NOTIFICATIONS_PUSH", "CONFERENCE", "CALL_CENTER",
+                        "DIAL_COLLEAGUES_ON_EXTENSION")},
     }
 
     def get_capabilities(self) -> list:

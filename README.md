@@ -121,6 +121,7 @@ Other switches:
 | `CAPABILITIES_CONFERENCE` | `false` | Merging calls into a conference. Happens entirely in Core and Janus — advertising only (WT-783) |
 | `CAPABILITIES_CONVERSATION_MUTE` | `true` | Muting one chat or SMS conversation. Stored and enforced by Core — advertising only (WT-1880) |
 | `CAPABILITIES_CALL_CENTER` | `false` | The "My Queues" screen (`/user/queues`, WT-1881) |
+| `CAPABILITIES_DIAL_COLLEAGUES_ON_EXTENSION` | `false` | Core calls a colleague dialled on a DID (their main or an additional number) on the extension instead; on by default for NetSapiens, whose dial plan routes a call to a DID like an external one and drops the video of a call that starts with it |
 | `CAPABILITIES_SESSION_AUTO_TERMINATE` | `true` | Lets users choose after how many idle days Core ends their sessions. Stored and enforced by Core, which refuses the setting while this is off (WT-1789) |
 
 ## PortaSwitch adapter settings
