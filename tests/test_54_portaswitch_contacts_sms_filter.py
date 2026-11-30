@@ -5,10 +5,12 @@ by "has a DID", so the adapter drops the contacts without one before it counts a
 The fake AdminAPI below matches `%pattern%` search params the way PortaBilling does and
 serves extension rows shaped like production ones: without any DID field.
 """
+import asyncio
 import os
 import sys
 
 import pytest
+import pytest_asyncio
 
 _app_path = os.path.join(os.path.dirname(__file__), '..', 'app')
 sys.path.insert(0, _app_path)
@@ -55,7 +57,7 @@ class FakeAdminAPI:
         self.accounts = accounts
         self.list_calls = []
 
-    async def get_account_list(self, i_customer, limit=None, offset=0, **search_params):
+    async def get_account_list(self, i_customer, get_total=True, limit=None, offset=0, **search_params):
         self.list_calls.append({"limit": limit, **search_params})
         assert limit is None or limit <= MAX_API_LIMIT, "PortaBilling rejects limit > 1000"
         rows = self.accounts
@@ -63,7 +65,8 @@ class FakeAdminAPI:
             needle = value.strip("%").lower()
             rows = [a for a in rows if needle in str(a.get(field, "")).lower()]
         window = rows[offset:offset + limit] if limit else rows[offset:]
-        return {"account_list": window, "total": len(rows)}
+        # Like PortaBilling: `total` only when asked for (WT-2117).
+        return {"account_list": window, **({"total": len(rows)} if get_total else {})}
 
     async def get_account_info(self, i_account=None, id=None, **kwargs):
         for account in self.accounts:
@@ -104,6 +107,20 @@ def make_adapter(accounts, mode=PortaSwitchContactsSelectingMode.ACCOUNTS, custo
     adapter._admin_api = FakeAdminAPI(accounts)
     adapter._account_api = FakeAccountAPI()
     return adapter
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def stop_warm_tasks():
+    """The warm task of a group of offices outlives the request on purpose (WT-2117); a
+    test must not leave it to be destroyed with the loop."""
+    yield
+    pending = [
+        task for task in asyncio.all_tasks()
+        if task is not asyncio.current_task() and "_keep_group_warm" in repr(task.get_coro())
+    ]
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def fetch(adapter, search=None, page=1, items_per_page=40, **kwargs):
@@ -259,7 +276,30 @@ async def test_cached_search_matches_extension_and_alias_did():
 
 
 @pytest.mark.asyncio
-async def test_search_without_flag_keeps_field_queries_even_with_cache():
+async def test_any_search_runs_over_the_cache_with_it_on():
+    # Not only the SMS picker's: a keystroke in any search box cost five field queries per
+    # office of a hierarchy (WT-2117).
     adapter = make_adapter(directory(10, sms_every=3), cache_ttl=300)
+    items, total = await fetch(adapter, search="john")
+    assert searched_calls(adapter) == []
+    assert total == len(items) > 0
+
+
+@pytest.mark.asyncio
+async def test_search_without_the_cache_keeps_field_queries():
+    adapter = make_adapter(directory(10, sms_every=3))
     await fetch(adapter, search="john")
     assert searched_calls(adapter)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_search_lists_a_number_match_before_a_name_match():
+    accounts = [
+        make_account(CURRENT_I_ACCOUNT),
+        make_account(6001, firstname="Caller 6003"),
+        make_account(6003, firstname="Ann"),
+    ]
+    adapter = make_adapter(accounts, cache_ttl=300)
+    items, _ = await fetch(adapter, search="6003")
+    in_order = [int(c.user_id.root if hasattr(c.user_id, 'root') else c.user_id) for c in items]
+    assert in_order == [6003, 6001], "the field queries list an id match first"

@@ -243,11 +243,63 @@ can come back short; lowering it would drop the last page from a client's count.
 ### A number lookup stays within the user's customer (WT-2333)
 
 `get_account_list` sends `get_only_real_accounts=1`, so an alias row is never in it, and
-`retrieve_contacts_v2` finds an alias number with `get_account_info(id=...)` - which has no
-customer filter and searches the whole switch. Its result, after `_resolve_master`, is kept
-only when `_is_own_customer` finds its `i_customer` in `all_i_customers`; without it a
-lookup exposed another customer's account, extension and SIP status. Do not drop the
-alias step to fix a leak, and do not add another one without the check.
+`retrieve_contacts_v2` finds a number - main or alias - with `get_account_info(id=...)`, which
+has no customer filter and searches the whole switch. Its result, an alias followed to its
+owner, is kept only when `_is_own_customer` finds its `i_customer` in `all_i_customers`;
+without it a lookup exposed another customer's account, extension and SIP status. Do not
+drop the check, and do not add another `get_account_info(id=...)` without it.
+
+`_account_by_number` then reads the row again with `get_account_list(id=...)` in the
+account's own office. That is not redundant: `get_account_info` has no `alias_list` and
+returns closed accounts too, and the list's filters are what keeps a closed account from
+being shown as a contact. Asking `get_account_list` of every office instead, as the lookup
+did before WT-2117, cost a request per office for every number.
+
+### Contacts of an office hierarchy cost a request per office (WT-2117)
+
+PortaBilling has no call for the accounts of a whole hierarchy: `get_account_list` filters
+by one `i_customer` (an unknown filter such as `i_main_office` is ignored silently and
+returns the whole environment), and `get_peers_contact_list` covers only the own and the
+main office. So a hierarchy is read one office at a time, and the code keeps that cheap:
+
+- **`get_total` only after a full page.** On MySQL `get_total=1` makes PortaBilling count
+  the accounts of every environment of the installation (`CountAccountsNumberPerEnv`) on
+  every call, so its cost grows with the installation, not with the customer asked about.
+  `_fetch_accounts_by_customer`
+  asks for the first page without it and decides by "a page shorter than the limit is the
+  last", which it always did for a short first page; a full page asks for the total once,
+  with a one-row request, and the other pages go in parallel as before (asking it with the
+  second page would put a page of wait before them). Search keeps `get_total`: its total goes to the client. Older
+  releases returned short pages while more rows existed (BA-43299, BA-43401, fixed in
+  mr115-6 / mr120-1 / mr121-0), but only with filters this read does not send.
+- **The cache is per office, the refresh per group.** A group is a hierarchy keyed by its
+  main office, or one customer keyed by itself. Stale offices of a request are re-read by one
+  task per group through `_gather_limited`; a task per office used to start hundreds at
+  once. While a group is asked for (`CONTACTS_GROUP_IDLE_TIMEOUT`), `_keep_group_warm`
+  re-reads its existing entries before they leave the stale window, so a request does not
+  read every office itself. It skips offices with no entry on purpose. Only a group costly
+  to read is kept warm (`_is_costly_to_read`: more than `FANOUT_LIMIT` offices, or an
+  office of a full page or more): one read in a single parallel round costs a request
+  nothing it would notice, and warming it would serve a rare poll (every 30 minutes with
+  hybrid presence) a list up to 9 x TTL old instead of reading the switch anew.
+- **All of it is per process.** The cache, the refresh tasks and the warm task live in one
+  adapter process, so with several replicas each reads on its own (the load on PortaBilling
+  multiplies) and serves its own snapshot, up to the stale window apart. The README says so
+  under "Contacts cache"; `shutdown()` cancels the tasks before the HTTP clients close.
+- **The hierarchy is cached** for `OFFICE_HIERARCHY_CACHE_TTL` (a setting, 600 s by
+  default, 0 for a read on every request), only with the cache on: `CONTACTS_CACHE_TTL=0`
+  touches no cache state at all, which the tests that bypass `__init__` rely on. A failed
+  lookup is not cached.
+- **Finding a contact does not ask every office.** A lookup by number costs
+  `get_account_info` plus one `get_account_list` (see the WT-2333 section), and with the
+  cache on a number of an account already cached costs nothing
+  (`_cached_accounts_by_number`, servable entries only, never a read). It keeps every
+  account a number belongs to - a number can be one account's extension and another's main
+  number or alias - and answers only with the whole group cached: with an office missing,
+  that office's account would be hidden, so every number goes to the switch. A `search` with
+  the cache on runs over the cached directory in memory, whatever `sms_capable` says; the
+  field queries cost five requests per office for every keystroke. The in-memory search
+  lists matches in the order of those queries' fields, a number match first.
 
 ### Callers waiting are keyed by `i_c_queue`, not `huntgroup_id`
 

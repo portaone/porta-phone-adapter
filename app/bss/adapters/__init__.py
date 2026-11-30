@@ -230,6 +230,12 @@ class BSSAdapter(SessionManagement, OTPHandler,
         object."""
         self.capabilities = self.calculate_capabilities()
 
+    async def shutdown(self) -> None:
+        """Stop whatever the adapter runs in the background. Called once when the
+        application shuts down, before its shared HTTP clients are closed, so that
+        nothing is left mid-request on a closed client. Nothing to stop by default."""
+        return None
+
     # virtual methods - override them in your subclass
     # these two are class methods, so they can be called without
     # creating an object instance

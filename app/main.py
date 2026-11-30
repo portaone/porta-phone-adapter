@@ -218,6 +218,13 @@ async def _start_metrics_server() -> None:
 @app.on_event("shutdown")
 async def _close_async_http_clients() -> None:
     """Release pooled httpx connections held by async connectors on shutdown."""
+    # The adapter's background tasks first: one left mid-request on a client that is
+    # being closed logs a failure for it and opens a new client nothing closes (WT-2117).
+    try:
+        await bss.shutdown()
+    except Exception as e:  # best-effort cleanup; the clients are closed regardless
+        import logging
+        logging.debug(f"Error stopping the adapter's background tasks on shutdown: {e}")
     try:
         from bss.async_http_api import close_shared_async_clients
         await close_shared_async_clients()

@@ -227,6 +227,20 @@ ACCOUNTS_CACHE_STALE_FACTOR: Final[int] = 10
 #: Deliberately not configurable — the `evicted` counter says if it ever bites.
 ACCOUNTS_CACHE_MAX_ROWS: Final[int] = 100_000
 
+#: int: Rows per Account/get_account_list page when a customer's accounts are read whole:
+#: the most the method returns (a larger limit is refused with `too_big.limit`).
+ACCOUNT_LIST_PAGE: Final[int] = 1000
+
+#: int: Upper bound on each office hierarchy cache (one entry per customer asked about).
+OFFICE_HIERARCHY_CACHE_MAX: Final[int] = 10_000
+
+#: int: Seconds after the last contacts request from anybody in a group of offices (a
+#: hierarchy, or one customer) that the group stops being kept warm (WT-2117). Longer than
+#: the apps' slowest contacts poll, 30 minutes with hybrid presence, so that such a poll
+#: still finds the list readable without a read of the switch. Only a group costly to
+#: read is kept warm at all (PortaSwitchAdapter._is_costly_to_read).
+CONTACTS_GROUP_IDLE_TIMEOUT: Final[int] = 3600
+
 #: int: AccountInfo.billing_model of a beneficiary account, one that has a sponsor.
 #: PortaBilling fills i_master_account for it too - with the sponsor, not a master
 #: as for an alias (billing_model 2) - so the two must not be confused (WT-2209).
@@ -484,9 +498,22 @@ class PortaSwitchAdapter(BSSAdapter):
         self._accounts_cache: Dict[int, tuple] = {}
         # One lock per customer, so a burst of contacts requests costs one read.
         self._accounts_cache_locks: Dict[int, asyncio.Lock] = {}
-        # In-flight background refreshes, kept referenced: the event loop only
-        # holds a weak reference to a task.
+        # In-flight background refreshes, one per group of offices (WT-2117), kept
+        # referenced: the event loop only holds a weak reference to a task.
         self._accounts_refresh_tasks: Dict[int, asyncio.Task] = {}
+        # Groups of offices kept warm (WT-2117), keyed by the main office (the customer
+        # itself outside a hierarchy): its offices, when anybody in it last asked for
+        # contacts, and the task that keeps it warm.
+        self._contacts_groups: Dict[int, List[int]] = {}
+        self._contacts_group_last_used: Dict[int, float] = {}
+        self._contacts_group_warm_tasks: Dict[int, asyncio.Task] = {}
+        # Set by shutdown(): from then on no background task is started.
+        self._contacts_cache_stopped = False
+        # Office hierarchies (WT-2117): i_customer -> (monotonic ts, its main office or
+        # None), main office -> (monotonic ts, its offices); one lock per key.
+        self._office_main_cache: Dict[int, tuple] = {}
+        self._office_list_cache: Dict[int, tuple] = {}
+        self._office_hierarchy_locks: Dict[tuple, asyncio.Lock] = {}
 
     def _init_env_email_cache_state(self) -> None:
         """Sets up the cache of the environment's notification email (WT-1663).
@@ -1095,9 +1122,7 @@ class PortaSwitchAdapter(BSSAdapter):
                         type.value for type in
                         self._portaswitch_settings.CONTACTS_SELECTING_EXTENSION_TYPES
                     }
-                    accounts_per_customer = await _gather_limited(
-                        [self._get_all_accounts_by_customer(c) for c in all_i_customers]
-                    )
+                    accounts_per_customer = await self._get_group_accounts(main_i_customer, all_i_customers)
                     accounts = [acc for accs in accounts_per_customer for acc in accs]
                     account_to_aliases = {account["i_account"]: account.get("alias_list", []) for account in accounts}
                     extensions = (await self._admin_api.get_extensions_list(
@@ -1110,9 +1135,7 @@ class PortaSwitchAdapter(BSSAdapter):
                             contacts.append(Serializer.get_contact_info_by_extension(ext, aliases, i_account))
                 case PortaSwitchContactsSelectingMode.ACCOUNTS:
                     # Fetch accounts from all offices in the hierarchy
-                    accounts_per_customer = await _gather_limited(
-                        [self._get_all_accounts_by_customer(c) for c in all_i_customers]
-                    )
+                    accounts_per_customer = await self._get_group_accounts(main_i_customer, all_i_customers)
                     accounts = [acc for accs in accounts_per_customer for acc in accs]
 
                     # When filtering by extension and in a hierarchy, use the unified extensions list
@@ -1293,7 +1316,7 @@ class PortaSwitchAdapter(BSSAdapter):
                 if account.get("id") and account.get("i_customer"):
                     try:
                         enriched = (await self._admin_api.get_account_list(
-                            int(account["i_customer"]), id=account["id"]
+                            int(account["i_customer"]), get_total=False, id=account["id"]
                         )).get("account_list", [])
                         if enriched:
                             return enriched[0]
@@ -1325,33 +1348,67 @@ class PortaSwitchAdapter(BSSAdapter):
 
             # If phone_numbers search is provided, ignore generic `search` and use a unified implementation
             if normalized_phone_numbers:
+                found_accounts: dict[int, dict] = {}  # keyed by i_account to deduplicate
+
+                # 0. With the account cache on and the whole group in it, a number of a cached
+                # account is answered from the cache, without a request (WT-2117). The rest -
+                # an external number, an account added since the last read, every number
+                # while an office is not cached - is looked up on the switch below.
+                from_cache = self._cached_accounts_by_number(all_i_customers, normalized_phone_numbers)
+                for accounts in from_cache.values():
+                    for account in accounts:
+                        found_accounts[int(account["i_account"])] = account
+                numbers_list = [n for n in normalized_phone_numbers if n not in from_cache]
+
                 # Build extension number → i_account index once for all customers
                 ext_number_to_i_account: dict[str, int] = {}
-                try:
-                    extensions = (await self._admin_api.get_extensions_list(
-                        main_i_customer, get_main_office_extensions=is_hierarchy
-                    ))["extensions_list"]
-                    ext_number_to_i_account = {
-                        ext["id"]: int(ext["i_account"])
-                        for ext in extensions
-                        if ext.get("id") and ext.get("i_account")
-                    }
-                except Exception as e:
-                    logging.debug(f"Failed to fetch extensions for phone_numbers lookup: {e}")
+                if numbers_list:
+                    try:
+                        extensions = (await self._admin_api.get_extensions_list(
+                            main_i_customer, get_main_office_extensions=is_hierarchy
+                        ))["extensions_list"]
+                        ext_number_to_i_account = {
+                            ext["id"]: int(ext["i_account"])
+                            for ext in extensions
+                            if ext.get("id") and ext.get("i_account")
+                        }
+                    except Exception as e:
+                        logging.debug(f"Failed to fetch extensions for phone_numbers lookup: {e}")
 
-                found_accounts: dict[int, dict] = {}  # keyed by i_account to deduplicate
+                async def _account_by_number(number: str) -> Optional[dict]:
+                    """The contact `number` belongs to - the account whose main number or alias it
+                    is, in the user's customer or hierarchy - as get_account_list returns it.
+
+                    get_account_info(id=...) finds a number on the whole switch in one request;
+                    asking get_account_list of every office for it cost one request per office,
+                    one after another: 416 for each number in a hierarchy of 416 offices
+                    (WT-2117). An alias is followed to its owner, a beneficiary stays itself
+                    (WT-2209), and the owner must be of the user's customer or hierarchy
+                    (WT-2333). The row is then read with get_account_list in its own office: for
+                    the aliases and the status get_account_info does not return, and for the
+                    filters of the list, so that a closed account is still not a contact."""
+                    try:
+                        account = (await self._admin_api.get_account_info(id=number)).get("account_info")
+                        if account and not _is_beneficiary(account) and account.get("i_master_account"):
+                            account = (await self._admin_api.get_account_info(
+                                i_account=account["i_master_account"]
+                            )).get("account_info")
+                        if not account or not _is_own_customer(account):
+                            return None
+                        rows = (await self._admin_api.get_account_list(
+                            int(account["i_customer"]), get_total=False, id=account["id"]
+                        )).get("account_list") or []
+                    except Exception as e:
+                        logging.debug(f"Failed to look up the account of phone number {number}: {e}")
+                        return None
+                    return next((row for row in rows if int(row["i_account"]) == int(account["i_account"])), None)
 
                 async def _lookup_number(number: str) -> dict[int, dict]:
                     result: dict[int, dict] = {}
-                    # 1. Search by main number
-                    for cust_id in all_i_customers:
-                        try:
-                            accounts = await self._admin_api.get_account_list(cust_id, id=number)
-                            for account in (accounts.get("account_list", []) or []):
-                                resolved = await _resolve_master(account)
-                                result[int(resolved["i_account"])] = resolved
-                        except Exception as e:
-                            logging.debug(f"Failed to fetch accounts for phone number {number} in customer {cust_id}: {e}")
+                    # 1. The account whose number - main or alias - it is
+                    account = await _account_by_number(number)
+                    if account:
+                        result[int(account["i_account"])] = account
                     # 2. Search by extension number (short dial)
                     if number in ext_number_to_i_account:
                         ext_i_account = ext_number_to_i_account[number]
@@ -1365,7 +1422,6 @@ class PortaSwitchAdapter(BSSAdapter):
                                 logging.debug(f"Failed to fetch account for extension number {number}: {e}")
                     return result
 
-                numbers_list = list(normalized_phone_numbers)
                 lookup_results = await _gather_limited(
                     [_lookup_number(n) for n in numbers_list], return_exceptions=True
                 )
@@ -1374,36 +1430,6 @@ class PortaSwitchAdapter(BSSAdapter):
                         logging.debug(f"Parallel number lookup error for {number}: {res}")
                         continue
                     found_accounts.update(res)
-
-                # 3. For alias/additional numbers not yet matched, try a direct account info lookup
-                found_numbers: set[str] = set()
-                for account in found_accounts.values():
-                    found_numbers.add(account.get("id", ""))
-                    for alias in account.get("alias_list", []):
-                        found_numbers.add(alias.get("id", ""))
-
-                async def _lookup_alias(number: str) -> tuple[int, dict] | None:
-                    try:
-                        account = (await self._admin_api.get_account_info(id=number)).get("account_info")
-                        if account:
-                            resolved = await _resolve_master(account)
-                            if _is_own_customer(resolved):
-                                return int(resolved["i_account"]), resolved
-                    except Exception as e:
-                        logging.debug(f"Account not found for alias/additional number {number}: {e}")
-                    return None
-
-                remaining = normalized_phone_numbers - found_numbers
-                if remaining:
-                    alias_results = await _gather_limited(
-                        [_lookup_alias(n) for n in remaining], return_exceptions=True
-                    )
-                    for pair in alias_results:
-                        if isinstance(pair, Exception):
-                            logging.debug(f"Alias lookup error: {pair}")
-                            continue
-                        if pair is not None:
-                            found_accounts[pair[0]] = pair[1]
 
                 contacts: list[ContactInfo] = [
                     Serializer.get_contact_info_by_account(account, i_account)
@@ -1535,19 +1561,20 @@ class PortaSwitchAdapter(BSSAdapter):
                             return False
                         return account["i_account"] != i_account
 
-                    # With sms_capable and the account cache on, a search runs over the cached
-                    # directory in memory: the total is exact and a keystroke costs no PortaBilling
-                    # calls (one extensions list in an office hierarchy), where the field queries
-                    # below may need a second, 1000-row round.
-                    search_in_cache = (
-                        bool(search) and sms_capable and self._portaswitch_settings.CONTACTS_CACHE_TTL > 0
-                    )
+                    # With the account cache on, a search runs over the cached directory in memory:
+                    # the total is exact and a keystroke costs no PortaBilling calls (one extensions
+                    # list in an office hierarchy). The field queries below cost five requests per
+                    # office for every keystroke - 2,080 for a hierarchy of 416 offices (WT-2117) -
+                    # and may need a second, 1000-row round (WT-1609).
+                    search_in_cache = bool(search) and self._portaswitch_settings.CONTACTS_CACHE_TTL > 0
                     search_truncated = False
                     search_fetch_limit = MAX_API_LIMIT
 
                     async def _search_cached_accounts(accounts: list[dict]) -> list[dict]:
                         """The in-memory counterpart of the field queries and the extension and
-                        alias-DID lookups of the search branch below."""
+                        alias-DID lookups of the search branch below, in their order: an account
+                        matched by its number comes before one matched by its name, as the field
+                        queries list them."""
                         needle = search.lower()
                         did = search.replace("+", "").strip()
                         # In an office hierarchy extensions live on the main office, so an
@@ -1565,15 +1592,22 @@ class PortaSwitchAdapter(BSSAdapter):
                             except Exception as e:
                                 logging.debug(f"Failed to fetch extensions for search: {e}")
 
-                        def _matches(account: dict) -> bool:
-                            if any(needle in str(account.get(field) or "").lower() for field in (
-                                    "id", "firstname", "lastname", "extension_name", "email", "extension_id")):
-                                return True
-                            if int(account["i_account"]) in ext_i_accounts:
-                                return True
-                            return bool(did) and any(alias.get("id") == did for alias in account.get("alias_list", []))
+                        fields = ("id", "firstname", "lastname", "extension_name", "email", "extension_id")
 
-                        return [a for a in accounts if _matches(a)]
+                        def _rank(account: dict) -> Optional[int]:
+                            """The position of the first thing `account` matches by, None if none."""
+                            for position, field in enumerate(fields):
+                                if needle in str(account.get(field) or "").lower():
+                                    return position
+                            if int(account["i_account"]) in ext_i_accounts:
+                                return len(fields)
+                            if did and any(alias.get("id") == did for alias in account.get("alias_list", [])):
+                                return len(fields) + 1
+                            return None
+
+                        ranked = [(rank, a) for a in accounts if (rank := _rank(a)) is not None]
+                        # sorted() is stable: within one rank the order of `accounts` stays
+                        return [a for _, a in sorted(ranked, key=lambda pair: pair[0])]
 
                     if search and not search_in_cache:
                         # Search mode: run all (customer × field) combinations in parallel.
@@ -1699,9 +1733,7 @@ class PortaSwitchAdapter(BSSAdapter):
                         # the two made consecutive pages overlap by a margin that grew with the
                         # page number. For a customer outside an office hierarchy
                         # all_i_customers == [main_i_customer], so this is a single fan-out.
-                        accounts_per_customer = await _gather_limited(
-                            [self._get_all_accounts_by_customer(c) for c in all_i_customers]
-                        )
+                        accounts_per_customer = await self._get_group_accounts(main_i_customer, all_i_customers)
                         # Order deterministically: get_account_list is never sent an ORDER BY,
                         # so the row order of separate calls — the parallel chunks here, and the
                         # next page's own request — is unspecified. Sorting on i_account makes
@@ -3327,9 +3359,12 @@ class PortaSwitchAdapter(BSSAdapter):
                     limit = 1000
 
                     while remaining_numbers and offset < 10000:  # Safety limit to prevent infinite loops
-                        accounts = await self._admin_api.get_account_list(int(customer_id), limit=limit, offset=offset)
+                        # No total: a short page ends the walk, and the count costs a scan of
+                        # every account of the installation on MySQL (WT-2117).
+                        accounts = await self._admin_api.get_account_list(
+                            int(customer_id), get_total=False, limit=limit, offset=offset
+                        )
                         page = accounts.get("account_list", []) if isinstance(accounts, dict) else []
-                        total = accounts.get("total") if isinstance(accounts, dict) else None
 
                         # Process accounts in this batch
                         for account in page:
@@ -3340,8 +3375,6 @@ class PortaSwitchAdapter(BSSAdapter):
 
                         # Stop if we've processed all accounts or found all target numbers
                         if not remaining_numbers or len(page) < limit:
-                            break
-                        if total is not None and offset + len(page) >= int(total):
                             break
 
                         offset += limit
@@ -3383,50 +3416,98 @@ class PortaSwitchAdapter(BSSAdapter):
                   (with get_main_office_extensions=True) to get extensions across all offices
                 - all_i_customers: list of all customer IDs (main + branches) — used to fetch
                   accounts from every office. Contains only [i_customer] when not in a hierarchy.
+
+        With the account-list cache on, both halves - the customer's main office and the
+        main office's list of offices - are reused for OFFICE_HIERARCHY_CACHE_TTL (WT-2117):
+        without that every contacts request spent two requests on them, a cache hit
+        included. A read that fails is not cached: the request falls back as it always
+        has, and the next one asks again.
         """
         try:
-            customer_info = (await self._admin_api.get_customer_info(i_customer)).get("customer_info", {})
-            i_office_type = customer_info.get("i_office_type")
-
-            if i_office_type == 2:  # branch_office: delegate to main office's hierarchy
-                i_main_office = customer_info.get("i_main_office")
-                if i_main_office:
-                    main_id = int(i_main_office)
-                    logging.debug(
-                        f"Customer {i_customer} is a branch office; resolving via main office {main_id}"
-                    )
-                    return await self._get_all_office_customers_for_main(main_id)
-            elif i_office_type == 3:  # main_office: collect main + all branches
-                logging.debug(f"Customer {i_customer} is a main office; collecting all branch customers")
-                return await self._get_all_office_customers_for_main(i_customer)
+            main_id = await self._cached_office_lookup(
+                "main", i_customer, lambda: self._read_main_office(i_customer)
+            )
         except Exception as e:
             logging.warning(f"Failed to resolve office type for i_customer={i_customer}: {e}")
+            return i_customer, [i_customer]
+        if main_id is None:
+            return i_customer, [i_customer]
 
-        return i_customer, [i_customer]
-
-    async def _get_all_office_customers_for_main(self, main_i_customer: int) -> tuple[int, list[int]]:
-        """Returns (main_i_customer, [main_i_customer] + all branch i_customers).
-
-        Parameters:
-            main_i_customer (int): The i_customer of the main office.
-
-        Returns:
-            tuple[int, list[int]]: The main office customer ID and the full list of customer IDs
-                (main + all branch offices).
-        """
         try:
-            result = await self._admin_api.get_customer_list(main_i_customer)
-            branch_ids = [
-                int(c["i_customer"])
-                for c in result.get("customer_list", [])
-                if c.get("i_customer")
-            ]
-            all_ids = [main_i_customer] + branch_ids
-            logging.debug(f"Main office {main_i_customer} has branch offices: {branch_ids}")
-            return main_i_customer, all_ids
+            offices = await self._cached_office_lookup(
+                "offices", main_id, lambda: self._read_office_list(main_id)
+            )
         except Exception as e:
-            logging.warning(f"Failed to get branch customers for main office {main_i_customer}: {e}")
-            return main_i_customer, [main_i_customer]
+            logging.warning(f"Failed to get branch customers for main office {main_id}: {e}")
+            return main_id, [main_id]
+        return main_id, list(offices)
+
+    async def _read_main_office(self, i_customer: int) -> Optional[int]:
+        """The main office of `i_customer`'s hierarchy: itself for a main office, its
+        i_main_office for a branch, None outside a hierarchy."""
+        customer_info = (await self._admin_api.get_customer_info(i_customer)).get("customer_info", {})
+        i_office_type = customer_info.get("i_office_type")
+
+        if i_office_type == BRANCH_OFFICE_TYPE:  # branch_office: delegate to main office's hierarchy
+            i_main_office = customer_info.get("i_main_office")
+            if i_main_office:
+                main_id = int(i_main_office)
+                logging.debug(f"Customer {i_customer} is a branch office; resolving via main office {main_id}")
+                return main_id
+        elif i_office_type == 3:  # main_office: collect main + all branches
+            logging.debug(f"Customer {i_customer} is a main office; collecting all branch customers")
+            return i_customer
+        return None
+
+    async def _read_office_list(self, main_i_customer: int) -> tuple[int, ...]:
+        """The main office and all its branch offices, the main office first."""
+        result = await self._admin_api.get_customer_list(main_i_customer)
+        branch_ids = [
+            int(c["i_customer"])
+            for c in result.get("customer_list", [])
+            if c.get("i_customer")
+        ]
+        logging.debug(f"Main office {main_i_customer} has branch offices: {branch_ids}")
+        return (main_i_customer, *branch_ids)
+
+    async def _cached_office_lookup(self, kind: str, key: int, read: Callable[[], Awaitable]):
+        """`read()`'s answer for `key`, reused for OFFICE_HIERARCHY_CACHE_TTL (WT-2117).
+
+        `kind` is "main" (a customer's main office) or "offices" (a main office's offices).
+        Only while the account-list cache is on: CONTACTS_CACHE_TTL=0 promises a live read
+        on every request, and that includes which offices there are - and with it off no
+        cache state is touched at all. OFFICE_HIERARCHY_CACHE_TTL=0 asks for the same of
+        the hierarchy alone. One read at a time per key, so a burst after the
+        entry expires costs one. A failed read raises and leaves nothing behind.
+        """
+        ttl = self._portaswitch_settings.OFFICE_HIERARCHY_CACHE_TTL
+        if self._portaswitch_settings.CONTACTS_CACHE_TTL <= 0 or ttl <= 0:
+            return await read()
+        cache = self._office_main_cache if kind == "main" else self._office_list_cache
+
+        def _fresh(entry) -> bool:
+            return entry is not None and time.monotonic() - entry[0] < ttl
+
+        entry = cache.get(key)
+        if _fresh(entry):
+            return entry[1]
+        lock = self._office_hierarchy_locks.setdefault((kind, key), asyncio.Lock())
+        async with lock:
+            entry = cache.get(key)
+            if _fresh(entry):
+                return entry[1]
+            value = await read()
+            cache[key] = (time.monotonic(), value)
+            if len(cache) > OFFICE_HIERARCHY_CACHE_MAX:
+                oldest = min(cache, key=lambda k: cache[k][0])
+                del cache[oldest]
+                # Bounded alongside the entry it guarded, like the account-list locks.
+                # One that is held stays: its holder and those waiting on it still
+                # need it to keep the read to one at a time.
+                evicted = self._office_hierarchy_locks.get((kind, oldest))
+                if evicted is not None and not evicted.locked():
+                    del self._office_hierarchy_locks[(kind, oldest)]
+            return value
 
     async def _get_all_accounts_by_customer(self, i_customer: int, **search_params) -> list[dict]:
         """All accounts of a customer, served from the cache when one is enabled.
@@ -3438,26 +3519,215 @@ class PortaSwitchAdapter(BSSAdapter):
 
         Search results are never cached: they are already bounded to the page
         being asked for, and their key space (field x pattern) is unbounded.
+
+        A customer read this way is a group of one office; the contacts paths read
+        a whole hierarchy through _get_group_accounts.
         """
         ttl = self._portaswitch_settings.CONTACTS_CACHE_TTL
         if ttl <= 0 or search_params:
             return await self._fetch_accounts_by_customer(i_customer, **search_params)
+        return (await self._get_group_accounts(i_customer, [i_customer]))[0]
 
-        entry = self._accounts_cache.get(i_customer)
-        if entry is not None:
-            age = time.monotonic() - entry[0]
-            if age < ttl:
-                _record_cache_event("hit")
-                return entry[1]
-            if age < ttl * ACCOUNTS_CACHE_STALE_FACTOR:
-                # Hand back what we have and re-read behind the request: making a
-                # burst of clients wait on one slow read of the whole list is how
-                # the deadline cancellations of WT-1922 got started.
-                _record_cache_event("stale")
-                self._schedule_accounts_refresh(i_customer)
-                return entry[1]
+    def _cached_accounts_by_number(self, offices: List[int], numbers: set[str]) -> dict[str, List[dict]]:
+        """The cached accounts of `offices` that `numbers` belong to, by number (WT-2117).
 
-        return await self._read_accounts_into_cache(i_customer)
+        A number is an account's main number, one of its aliases or its extension, as the
+        lookup by number on the switch matches them. It can belong to two accounts, as the
+        extension of one and the main number or an alias of another, so every match is kept.
+
+        Only when every office has an entry still servable, and none is read anew: with an
+        office missing, an account of it could own a number another office's account also
+        has, and answering from the rest would hide it. Then, and with the cache off, the
+        answer is empty and every number is left to the switch. A number none of the cached
+        accounts has is left to the switch too.
+        """
+        ttl = self._portaswitch_settings.CONTACTS_CACHE_TTL
+        if ttl <= 0 or not numbers:
+            return {}
+        now = time.monotonic()
+        cached: List[list] = []
+        for office in offices:
+            entry = self._accounts_cache.get(office)
+            if entry is None or now - entry[0] >= ttl * ACCOUNTS_CACHE_STALE_FACTOR:
+                return {}
+            cached.append(entry[1])
+        found: dict[str, List[dict]] = {}
+        for accounts in cached:
+            for account in accounts:
+                own = (
+                    account.get("id"),
+                    account.get("extension_id"),
+                    *(alias.get("id") for alias in account.get("alias_list") or []),
+                )
+                for number in own:
+                    number = str(number or "").replace("+", "").strip()
+                    if number in numbers:
+                        matches = found.setdefault(number, [])
+                        if all(match is not account for match in matches):
+                            matches.append(account)
+        return found
+
+    async def _get_group_accounts(self, group: int, offices: List[int]) -> list[list[dict]]:
+        """The account lists of a group of offices, one per office in the order of `offices`.
+
+        A group is an office hierarchy, keyed by its main office, or one customer outside
+        a hierarchy, keyed by itself (WT-2117). Every office keeps its own cache entry;
+        what is per group is how the entries are refreshed:
+
+        - a fresh entry is served; a stale one is served too, and all the stale offices
+          of the request are re-read behind it by one task, FANOUT_LIMIT at a time. One
+          task per office started them all at once, hundreds for a large hierarchy,
+          bounded only by the connection pool's admission limit;
+        - only an office with no entry, or one past the stale window, is read inside
+          the request, as before;
+        - a group costly to read (_is_costly_to_read) is kept warm while anybody in it
+          asks for contacts (_keep_group_warm), so that a request finds its entries
+          servable instead of waiting for a read of every office. A cheap one is read
+          by the request once its entries are past the stale window, as before.
+
+        Without the cache (CONTACTS_CACHE_TTL=0) every office is read, as before.
+        """
+        ttl = self._portaswitch_settings.CONTACTS_CACHE_TTL
+        if ttl <= 0:
+            return await _gather_limited([self._fetch_accounts_by_customer(c) for c in offices])
+
+        self._note_group_use(group, offices)
+        stale: List[int] = []
+
+        async def _one(i_customer: int) -> list[dict]:
+            entry = self._accounts_cache.get(i_customer)
+            if entry is not None:
+                age = time.monotonic() - entry[0]
+                if age < ttl:
+                    _record_cache_event("hit")
+                    return entry[1]
+                if age < ttl * ACCOUNTS_CACHE_STALE_FACTOR:
+                    # Hand back what we have and re-read behind the request: making a
+                    # burst of clients wait on one slow read of the whole list is how
+                    # the deadline cancellations of WT-1922 got started.
+                    _record_cache_event("stale")
+                    stale.append(i_customer)
+                    return entry[1]
+            return await self._read_accounts_into_cache(i_customer)
+
+        try:
+            return await _gather_limited([_one(c) for c in offices])
+        finally:
+            # Also when the request's deadline cancels it while it reads missing offices:
+            # the stale ones it already served still get their refresh.
+            if stale:
+                self._schedule_accounts_refresh(group, stale)
+
+    def _note_group_use(self, group: int, offices: List[int]) -> None:
+        """Record a contacts request of `group` and make sure the group is kept warm, if
+        it is costly to read. A cheap group leaves nothing behind."""
+        if self._contacts_cache_stopped:
+            return
+        task = self._contacts_group_warm_tasks.get(group)
+        running = task is not None and not task.done()
+        if not running and not self._is_costly_to_read(offices):
+            return
+        self._contacts_groups[group] = list(offices)
+        self._contacts_group_last_used[group] = time.monotonic()
+        if running:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # no loop: nothing to schedule onto
+            return
+        task = loop.create_task(self._keep_group_warm(group))
+        self._contacts_group_warm_tasks[group] = task
+        task.add_done_callback(
+            lambda finished, key=group: self._forget_task(self._contacts_group_warm_tasks, key, finished)
+        )
+
+    def _is_costly_to_read(self, offices: List[int]) -> bool:
+        """Whether a request reading `offices` itself would wait for more than one call.
+
+        Up to FANOUT_LIMIT offices of less than a page each are read in one parallel round
+        of one page each, about as long as a single call. Keeping such a group warm buys a
+        request nothing it would wait for, and costs it freshness: a poll every 30 minutes
+        would be served a list the warm task read up to (factor - 1) x TTL ago, where
+        without it the entries are past the stale window and the poll reads them anew.
+        A customer of a page or more counts once its entry shows it.
+        """
+        if len(offices) > FANOUT_LIMIT:
+            return True
+        for i_customer in offices:
+            entry = self._accounts_cache.get(i_customer)
+            if entry is not None and len(entry[1]) >= ACCOUNT_LIST_PAGE:
+                return True
+        return False
+
+    async def _keep_group_warm(self, group: int) -> None:
+        """Re-read a group's offices before their entries leave the stale window (WT-2117).
+
+        An entry is servable up to ACCOUNTS_CACHE_STALE_FACTOR x TTL; past that the next
+        request reads the office inside itself, and for a hierarchy that is a read of
+        every office, which is what timed out at the customer of WT-2117. So while the
+        group is in use the offices are re-read once they are (factor - 1) x TTL old:
+        a group asked for often never gets there, the stale refresh of its requests
+        keeps it younger; one asked for rarely, every 30 minutes with hybrid presence,
+        costs a read of its offices every (factor - 1) x TTL, in the background,
+        FANOUT_LIMIT at a time, instead of one inside every request. Only a group costly
+        to read (_is_costly_to_read) is worth that.
+
+        The task ends CONTACTS_GROUP_IDLE_TIMEOUT after the group's last request, when
+        the group is no longer costly to read, or when the cache is switched off. A
+        failed office is retried a TTL later, not at once.
+        """
+        while True:
+            ttl = self._portaswitch_settings.CONTACTS_CACHE_TTL
+            now = time.monotonic()
+            last_used = self._contacts_group_last_used.get(group)
+            if (
+                ttl <= 0
+                or last_used is None
+                or now - last_used >= CONTACTS_GROUP_IDLE_TIMEOUT
+                or not self._is_costly_to_read(self._contacts_groups.get(group, []))
+            ):
+                # No await since the check: a request cannot have used the group meanwhile.
+                self._contacts_groups.pop(group, None)
+                self._contacts_group_last_used.pop(group, None)
+                return
+
+            warm_age = ttl * (ACCOUNTS_CACHE_STALE_FACTOR - 1)
+            due: List[int] = []
+            wait = warm_age
+            for i_customer in self._contacts_groups.get(group, []):
+                entry = self._accounts_cache.get(i_customer)
+                if entry is None:
+                    # Kept warm means kept from expiring: an office with no entry is being
+                    # read by a request, failed its read, or was evicted, and the next
+                    # request reads it as it always has.
+                    continue
+                left = warm_age - (now - entry[0])
+                if left <= 0:
+                    due.append(i_customer)
+                else:
+                    wait = min(wait, left)
+
+            if due:
+                await self._refresh_group_now(group, due)
+                wait = ttl
+            # Wake for the idle timeout too, so that an unused group does not linger.
+            wait = min(wait, CONTACTS_GROUP_IDLE_TIMEOUT - (now - last_used))
+            await asyncio.sleep(max(wait, 1.0))
+
+    async def _refresh_group_now(self, group: int, offices: List[int]) -> None:
+        """Re-read `offices` of `group` through the group's refresh task and wait for it.
+
+        Shares the task with the stale refresh of the requests, so the two together
+        still read FANOUT_LIMIT offices at a time. A refresh already running is waited
+        for instead; offices it did not cover are found due again on the next round.
+        """
+        task = self._accounts_refresh_tasks.get(group)
+        if task is None or task.done():
+            self._schedule_accounts_refresh(group, offices)
+            task = self._accounts_refresh_tasks.get(group)
+        if task is not None:
+            # asyncio.wait, not await: cancelling the warm task must not cancel the refresh.
+            await asyncio.wait({task})
 
     async def _read_accounts_into_cache(self, i_customer: int) -> list[dict]:
         """Read one customer's accounts under a per-customer lock and cache them.
@@ -3476,60 +3746,92 @@ class PortaSwitchAdapter(BSSAdapter):
                 return entry[1]
 
             _record_cache_event("miss")
+            # A customer that filled a page last time reads as it always did (WT-2117).
+            expect_large = entry is not None and len(entry[1]) >= ACCOUNT_LIST_PAGE
             accounts = [
                 _project_account(account)
-                for account in await self._fetch_accounts_by_customer(i_customer)
+                for account in await self._fetch_accounts_by_customer(i_customer, expect_large=expect_large)
             ]
             self._store_accounts(i_customer, accounts)
             return accounts
 
-    def _schedule_accounts_refresh(self, i_customer: int) -> None:
-        """Start a background re-read of one customer's accounts, at most one.
+    def _schedule_accounts_refresh(self, group: int, offices: List[int]) -> None:
+        """Start a background re-read of a group's `offices`, at most one per group.
 
         A detached task on purpose: ``asyncio.wait_for`` in ``call_bss`` cancels
         the request's own task tree, and a task started with ``create_task`` is
         not part of it — so the refresh survives the deadline of whichever
-        request happened to trigger it.
+        request happened to trigger it. While one runs, a request finding other
+        stale offices of the group starts nothing: the next request after it does.
         """
-        task = self._accounts_refresh_tasks.get(i_customer)
+        if self._contacts_cache_stopped:
+            return
+        task = self._accounts_refresh_tasks.get(group)
         if task is not None and not task.done():
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:  # no loop: nothing to schedule onto
             return
-        task = loop.create_task(self._refresh_accounts(i_customer))
-        self._accounts_refresh_tasks[i_customer] = task
+        task = loop.create_task(self._refresh_accounts(list(offices)))
+        self._accounts_refresh_tasks[group] = task
         task.add_done_callback(
-            lambda finished, customer=i_customer: self._forget_refresh_task(customer, finished)
+            lambda finished, key=group: self._forget_task(self._accounts_refresh_tasks, key, finished)
         )
 
-    def _forget_refresh_task(self, i_customer: int, finished: asyncio.Task) -> None:
-        """Drop a finished refresh task, but only if it is still the current one.
+    async def shutdown(self) -> None:
+        """Cancel the contacts cache's background tasks and wait for them (WT-2117).
+
+        The application closes the shared HTTP clients right after this. A refresh
+        still running then has its requests cut off, logs a warning for each, and
+        opens a new client for the offices left in its round, which nothing closes.
+        The warm tasks first, then the refreshes: a warm task only waits for a refresh
+        (_refresh_group_now), so cancelling it does not cancel the refresh. The cache
+        itself needs nothing, it ends with the process.
+        """
+        self._contacts_cache_stopped = True
+        tasks = [*self._contacts_group_warm_tasks.values(), *self._accounts_refresh_tasks.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._contacts_group_warm_tasks.clear()
+        self._accounts_refresh_tasks.clear()
+
+    def _forget_refresh_task(self, group: int, finished: asyncio.Task) -> None:
+        """Drop a finished refresh task of `group`, see _forget_task."""
+        self._forget_task(self._accounts_refresh_tasks, group, finished)
+
+    @staticmethod
+    def _forget_task(tasks: Dict[int, asyncio.Task], key: int, finished: asyncio.Task) -> None:
+        """Drop a finished task, but only if it is still the current one.
 
         A callback on an already-finished task runs via call_soon, so another
         coroutine can schedule a replacement first; popping blindly would delete
         that replacement and drop the strong reference the loop does not hold.
         """
-        if self._accounts_refresh_tasks.get(i_customer) is finished:
-            del self._accounts_refresh_tasks[i_customer]
+        if tasks.get(key) is finished:
+            del tasks[key]
 
-    async def _refresh_accounts(self, i_customer: int) -> None:
-        """Re-read one customer's accounts in the background.
+    async def _refresh_accounts(self, offices: List[int]) -> None:
+        """Re-read the accounts of `offices` in the background, FANOUT_LIMIT at a time.
 
         Every failure keeps the existing entry: a switch hiccup must not turn a
         list we could still serve into an error for every client. Exceptions are
         swallowed here rather than left on the task, which would only surface as
         "Task exception was never retrieved".
         """
-        try:
-            await self._read_accounts_into_cache(i_customer)
-            _record_cache_event("refresh")
-        except Exception as e:
-            _record_cache_event("refresh_failed")
-            logging.warning(
-                f"Failed to refresh the cached account list for i_customer={i_customer}: {e}"
-            )
+
+        async def _one(i_customer: int) -> None:
+            try:
+                await self._read_accounts_into_cache(i_customer)
+                _record_cache_event("refresh")
+            except Exception as e:
+                _record_cache_event("refresh_failed")
+                logging.warning(
+                    f"Failed to refresh the cached account list for i_customer={i_customer}: {e}"
+                )
+
+        await _gather_limited([_one(c) for c in offices])
 
     def _store_accounts(self, i_customer: int, accounts: list[dict]) -> None:
         self._accounts_cache[i_customer] = (time.monotonic(), accounts)
@@ -3570,35 +3872,81 @@ class PortaSwitchAdapter(BSSAdapter):
                 f"with i_customer={just_stored} alone; lower CONTACTS_CACHE_TTL or the fan-out"
             )
 
-    async def _fetch_accounts_by_customer(self, i_customer: int, **search_params) -> list[dict]:
-        """Fetch all accounts for a customer using parallel pagination.
+    async def _fetch_accounts_by_customer(self, i_customer: int, expect_large: bool = False,
+                                          **search_params) -> list[dict]:
+        """Fetch all accounts for a customer, the pages after the first in parallel.
+
+        The first page is asked for without `get_total`: on MySQL that flag makes
+        PortaBilling count the accounts of the whole installation on every call
+        (WT-2117), and a page shorter than the limit already says it is the last one -
+        the rule this method has always decided by for a short first page. Only a full
+        first page asks for the total, once, with a one-row request, so that the other
+        pages can still be read in parallel. Asking it with the second page instead
+        would put a whole page of wait before the parallel ones. A customer of up to
+        1000 accounts, which is nearly every office of a hierarchy, costs one request
+        without the count.
+
+        A customer already known to fill a page (`expect_large`, from the cached list)
+        asks for the total with its first page, as it always did: the count is paid
+        anyway, and the separate request would only add a round trip before the
+        parallel pages.
 
         Parameters:
             i_customer (int): The unique identifier of the customer.
+            expect_large (bool): The customer had at least a page of accounts last time.
             **search_params: Optional search parameters forwarded to get_account_list
                 (e.g. firstname="%john%", id="%555%").
 
         Returns:
             list[dict]: List of all account records for the specified customer.
         """
-        limit = 1000
+        limit = ACCOUNT_LIST_PAGE
 
-        resp = await self._admin_api.get_account_list(i_customer, limit=limit, offset=0, **search_params)
-        first_page = resp.get("account_list", []) if isinstance(resp, dict) else []
-        total = int(resp["total"]) if isinstance(resp, dict) and resp.get("total") else None
+        def _rows(resp) -> list[dict]:
+            return resp.get("account_list", []) if isinstance(resp, dict) else []
 
-        if not first_page or len(first_page) < limit or total is None or len(first_page) >= total:
+        def _total(resp) -> Optional[int]:
+            return int(resp["total"]) if isinstance(resp, dict) and resp.get("total") is not None else None
+
+        async def _fetch_page(offset: int, get_total: bool = False):
+            return await self._admin_api.get_account_list(
+                i_customer, get_total=get_total, limit=limit, offset=offset, **search_params
+            )
+
+        first = await _fetch_page(0, get_total=expect_large)
+        first_page = _rows(first)
+        # Not `== limit`: a dual-version system appends the source system's rows to the
+        # page, so a page can be longer than the limit; that one is read on, as before.
+        if len(first_page) < limit:
             return first_page
 
-        remaining_offsets = list(range(limit, total, limit))
+        total = _total(first)
+        if total is None:
+            total = _total(await self._admin_api.get_account_list(
+                i_customer, get_total=True, limit=1, offset=0, **search_params
+            ))
+        pages = [first_page]
 
-        async def _fetch_page(offset):
-            r = await self._admin_api.get_account_list(i_customer, limit=limit, offset=offset, **search_params)
-            return r.get("account_list", []) if isinstance(r, dict) else []
-
-        # Own semaphore per call (see _gather_limited) so this nested fan-out —
-        # itself invoked concurrently across customers — can't dead-lock.
-        remaining_pages = await _gather_limited([_fetch_page(o) for o in remaining_offsets])
+        if total is not None:
+            # Own semaphore per call (see _gather_limited) so this nested fan-out —
+            # itself invoked concurrently across customers — can't dead-lock.
+            pages.extend(_rows(r) for r in await _gather_limited(
+                [_fetch_page(offset) for offset in range(limit, total, limit)]
+            ))
+        else:
+            # No total after all: read on one page at a time until a short one. A page
+            # that brings nothing new stops it too, so a switch ignoring the offset
+            # cannot keep it going.
+            seen = {int(account["i_account"]) for account in first_page}
+            offset = limit
+            while True:
+                page = _rows(await _fetch_page(offset))
+                fresh = {int(account["i_account"]) for account in page} - seen
+                pages.append(page)
+                if len(page) < limit or not fresh:
+                    break
+                seen |= fresh
+                offset += limit
 
         # De-duplicate by i_account: the chunks are separate LIMIT/OFFSET queries and
         # get_account_list is never sent an ORDER BY, so an unstable row order between
@@ -3606,7 +3954,7 @@ class PortaSwitchAdapter(BSSAdapter):
         # bounds the damage but is not a cure — a row that lands in no chunk at all
         # would still be missed; that needs a server-side ORDER BY.
         by_i_account: dict[int, dict] = {}
-        for account in first_page + [acc for page in remaining_pages for acc in page]:
+        for account in (acc for page in pages for acc in page):
             by_i_account[int(account["i_account"])] = account
 
         return list(by_i_account.values())
