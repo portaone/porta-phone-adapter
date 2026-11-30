@@ -21,6 +21,7 @@ import jwt
 import requests
 
 import bss.adapters.netsapiens as netsapiens
+from bss.adapters import BSSAdapter
 from app_config import AppConfig
 from bss.types import (Capabilities, ConnectStatus, Direction, SIPRegistrationStatus, UserInfo,
                        ExtendedUserInfo, UserVoicemailMessagePatch)
@@ -335,6 +336,16 @@ class TestCapabilities:
                 Capabilities.callHistory} <= caps
         # NetSapiens refuses a presence PUBLISH
         assert Capabilities.sip_presence not in caps
+
+    def test_colleagues_are_called_on_the_extension(self, monkeypatch, adapter, ns):
+        # a call to a DID takes the external route, which drops the video of a call starting with it
+        assert Capabilities.dial_colleagues_on_extension in set(adapter.get_capabilities())
+        monkeypatch.setenv("CAPABILITIES_DIAL_COLLEAGUES_ON_EXTENSION", "false")
+        assert Capabilities.dial_colleagues_on_extension not in set(make_adapter(monkeypatch).get_capabilities())
+
+    def test_other_adapters_keep_dialling_the_number(self):
+        option = BSSAdapter.CONFIG_CAPABILITIES_OPTIONS["DIAL_COLLEAGUES_ON_EXTENSION"]
+        assert option == dict(default=False, option=Capabilities.dial_colleagues_on_extension)
 
     def test_a_feature_can_be_switched_off(self, monkeypatch, ns):
         monkeypatch.setenv("CAPABILITIES_SIP_DIALOGS", "false")

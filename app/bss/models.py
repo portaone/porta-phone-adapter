@@ -666,6 +666,8 @@ class SupportedEnum(Enum):
     voicemail_forward = "voicemailForward"
     # adding this manually
     voicemail_forward_adaptee = "voicemailForwardAdaptee"
+    # adding this manually
+    dial_colleagues_on_extension = "dialColleaguesOnExtension"
     session_auto_terminate = "sessionAutoTerminate"
     transcription = "transcription"
 
@@ -678,7 +680,7 @@ class SystemInfoShowResponse(BaseModel):
     name: str
     supported: List[SupportedEnum] = Field(
         ...,
-        description="A list of supported functionalities by the **Adaptee**.\n\nPossible functionalities values:\n* `signup` - supports the creation of new customer accounts\n* `otpSignin` - allows user authorization via One-Time Password (OTP)\n* `passwordSignin` - allows user authorization using login and password\n* `autoProvision` - allows user authorization using config token\n* `recordings` - provides access to call recordings\n* `callHistory` - provides access to call history\n* `extensions` - retrieves the list of other users (contacts)\n* `conference` - allows merging the calls on two or more lines into an audio conference\n* `conversationMute` - allows silencing new-message notifications of a single chat or SMS conversation\n* `voicemailSave` - allows marking a voicemail message as saved\n* `voicemailTrash` - deleting a voicemail message moves it to a trash it can be restored from\n* `voicemailForward` - allows passing a voicemail message on to another user\n* `voicemailForwardAdaptee` - the **Adaptee** passes a voicemail message on itself, into the recipient's own mailbox; with `voicemailForward` Core then hands a forward over to the **Adaptee** instead of keeping a copy\n* `transcription` - provides the speech-to-text transcription of a call recording\n",
+        description="A list of supported functionalities by the **Adaptee**.\n\nPossible functionalities values:\n* `signup` - supports the creation of new customer accounts\n* `otpSignin` - allows user authorization via One-Time Password (OTP)\n* `passwordSignin` - allows user authorization using login and password\n* `autoProvision` - allows user authorization using config token\n* `recordings` - provides access to call recordings\n* `callHistory` - provides access to call history\n* `extensions` - retrieves the list of other users (contacts)\n* `conference` - allows merging the calls on two or more lines into an audio conference\n* `conversationMute` - allows silencing new-message notifications of a single chat or SMS conversation\n* `voicemailSave` - allows marking a voicemail message as saved\n* `voicemailTrash` - deleting a voicemail message moves it to a trash it can be restored from\n* `voicemailForward` - allows passing a voicemail message on to another user\n* `voicemailForwardAdaptee` - the **Adaptee** passes a voicemail message on itself, into the recipient's own mailbox; with `voicemailForward` Core then hands a forward over to the **Adaptee** instead of keeping a copy\n* `transcription` - provides the speech-to-text transcription of a call recording\n* `dialColleaguesOnExtension` - a call to a colleague's main or additional number (a DID) is to be placed to the colleague's extension, as the **Adaptee**'s PBX routes a call to a DID like an external one\n",
     )
     version: str
 
