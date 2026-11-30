@@ -1,0 +1,10 @@
+{
+ "apiversion": "Version: 42.2.4",
+ "client_id": "1234.client",
+ "domain": "acme.1234.service",
+ "expires": 1796042536,
+ "scope": "Office Manager",
+ "territory": "1234",
+ "token": "***",
+ "uid": "101@acme.1234.service"
+}
