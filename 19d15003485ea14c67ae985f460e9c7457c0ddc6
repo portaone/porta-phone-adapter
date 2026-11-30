@@ -53,6 +53,24 @@
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "b5a5eb57_34e0b4e2",
+        "filename": "app/bss/adapters/portaswitch/adapter.py",
+        "patchSetId": 3
+      },
+      "lineNbr": 515,
+      "author": {
+        "id": 833
+      },
+      "writtenOn": "2026-11-30T11:17:23Z",
+      "side": 1,
+      "message": "Documented. The README has a section \"Contacts cache (PortaSwitch)\", linked from the PORTASWITCH_CONTACTS_CACHE_TTL row, and the commit message says the same: the cache is per process, its requests to PortaBilling multiply by the number of replicas, and replicas can answer from lists read up to 10 TTLs apart.\n\nThe load per replica is there too. The stale refresh: 416 requests about once a minute for 416 offices in use at a TTL of 60 s. The warm task, when no request comes: 416 requests per 9 minutes, about 0.8 a second on average, for an hour after the last request.\n\nI did not write \"run one replica\". Per-replica lists and pages that shift between refreshes are on main since WT-1922, and one replica does it too when a refresh lands between two page requests; more replicas make it more likely, they do not create it. The larger part of the N x load is the stale refresh of the requests, which this change brings from up to 90 requests at once to 10 per replica.\n\nSharing the cache between replicas is noted as a separate task.",
+      "parentUuid": "769d2dc2_79abf79c",
+      "revId": "19d15003485ea14c67ae985f460e9c7457c0ddc6",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "c40930f9_96f58739",
@@ -66,6 +84,24 @@
       "writtenOn": "2026-11-27T20:37:41Z",
       "side": 1,
       "message": "The warm and refresh tasks are not cancelled on shutdown. The shutdown hook closes the shared HTTP clients while these tasks may still be mid-request, which logs errors on every deploy. Please cancel `_contacts_group_warm_tasks` and `_accounts_refresh_tasks` before the clients are closed.",
+      "revId": "19d15003485ea14c67ae985f460e9c7457c0ddc6",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "003796ea_6d3a7bad",
+        "filename": "app/bss/adapters/portaswitch/adapter.py",
+        "patchSetId": 3
+      },
+      "lineNbr": 3581,
+      "author": {
+        "id": 833
+      },
+      "writtenOn": "2026-11-30T11:17:23Z",
+      "side": 1,
+      "message": "Done. The adapter has shutdown(), a no-op in BSSAdapter: for PortaSwitch it cancels the warm tasks, then the refresh tasks, and waits for them. The shutdown hook in main.py calls it before closing the clients, in a try of its own, so the clients are closed in any case. After it no new background task is started. Five tests cover it.\n\nIt fixes one more effect of the same cause: a refresh still running opened a new shared client for the rest of its round after the hook had closed them, and nothing closed that one.\n\nFor the record: what was logged were warnings (\"Failed to refresh the cached account list\"), and only when a refresh was mid-request at that moment.\n\nThe failover monitor tasks are not cancelled on shutdown either. That was so before this chain and I left them as they are; tell me if you want them included.",
+      "parentUuid": "c40930f9_96f58739",
       "revId": "19d15003485ea14c67ae985f460e9c7457c0ddc6",
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     }
