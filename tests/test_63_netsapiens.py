@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import time
+import warnings
 from urllib.parse import unquote
 
 _app_path = os.path.join(os.path.dirname(__file__), '..', 'app')
@@ -609,7 +610,11 @@ class TestCallHistory:
     def test_recorded_calls_carry_a_recording_id(self, adapter):
         session = adapter.autoprovision_session(sso_token())
         items, _ = adapter.retrieve_calls(session, UserInfo(user_id=f"1001@{DOMAIN}"))
-        assert {i.call_id: i.recording_id for i in items} == {"c1": "c1", "c2": None, "c3": None, "c4": None, "c5": None, "c6": None}
+        with warnings.catch_warnings():
+            # a recording id of the wrong type serializes, with a warning per call
+            warnings.simplefilter("error")
+            dumped = [i.model_dump(mode="json") for i in items]
+        assert {i["call_id"]: i["recording_id"] for i in dumped} == {"c1": "c1", "c2": None, "c3": None, "c4": None, "c5": None, "c6": None}
 
     def test_the_recording_downloads(self, adapter):
         session = adapter.autoprovision_session(sso_token())

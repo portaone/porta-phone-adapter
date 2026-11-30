@@ -28,7 +28,7 @@ from bss.types import (Capabilities, UserInfo, EndUser, ContactInfo,
                        OTPCreateResponse, OTPVerifyRequest,
                        UserVoicemailsResponse, VoicemailMessage, VoicemailMessageDetails,
                        VoicemailMessageAttachment, VoicemailMessageType, UserVoicemailMessagePatch,
-                       CallQueue, UserCallQueuesResponse,
+                       CallQueue, UserCallQueuesResponse, CallRecordingId,
                        )
 from report_error import WebTritErrorException, raise_webtrit_error
 from request_trace import sanitize_data
@@ -943,7 +943,9 @@ class NetsapiensAdapter(BSSAdapter):
                 found = list(pool.map(lambda i: self._recording(user.user_id, i.call_id), answered))
             for item, rec in zip(answered, found):
                 if rec:
-                    item.recording_id = item.call_id
+                    # set after the item is built, so not validated: give it the field's type, or
+                    # every serialized page logs a Pydantic warning per recorded call
+                    item.recording_id = CallRecordingId(item.call_id)
 
         return page_items, len(items)
 
