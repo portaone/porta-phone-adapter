@@ -1,0 +1,29 @@
+[
+ {
+  "accept_agent": "",
+  "address_id": null,
+  "aor": "sip:101@acme.1234.service",
+  "aor_user": "101",
+  "authentication_key": "<redacted>",
+  "auto_ans": "",
+  "avg_latency": "0",
+  "call_processing_rule": "no",
+  "callid_emgr": "",
+  "contact": "",
+  "expires": "50",
+  "hostname": "",
+  "latency": "0",
+  "mode": "",
+  "nat_wan": "automatic",
+  "ndperror": "0",
+  "received_from": "",
+  "registration_expires_time": "",
+  "registration_time": "",
+  "sub_fullname": "Test User",
+  "sub_login": "101@acme",
+  "sub_scope": "Office Manager",
+  "subscriber_domain": "acme.1234.service",
+  "subscriber_name": "101",
+  "user_agent": ""
+ }
+]
