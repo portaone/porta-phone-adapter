@@ -24,7 +24,7 @@ from bss.http_api import HTTPAPIConnectorWithLogin, OAuthSessionData, APIUser
 from bss.types import (Capabilities, UserInfo, EndUser, ContactInfo,
                        CDRInfo, ConnectStatus, SessionInfo,
                        SIPRegistrationStatus, Direction,
-                       Balance, BalanceType, Numbers, SIPServer, SIPInfo,
+                       Numbers, SIPServer, SIPInfo,
                        OTPCreateResponse, OTPVerifyRequest,
                        UserVoicemailsResponse, VoicemailMessage, VoicemailMessageDetails,
                        VoicemailMessageAttachment, VoicemailMessageType, UserVoicemailMessagePatch,
@@ -1651,7 +1651,7 @@ class NetsapiensAdapter(BSSAdapter):
                 additional=[],
                 sms=[],
             ),
-            "balance": Balance(balance_type=BalanceType.inapplicable, )
+            # NetSapiens has no billing: without a balance the clients show none
         }
         display_name = ext.get("name-full-name", f"{lastname}, {firstname}")
 
