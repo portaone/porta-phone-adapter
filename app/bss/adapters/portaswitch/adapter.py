@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -165,6 +166,18 @@ DEVICE_LIMITS_CACHE_MAX: Final[int] = 10_000
 #: int: Seconds to reuse a company's CRM address (WT-2109). Core asks for the user info of
 #: every employee, and the address is the same for all of them.
 CRM_HOST_CACHE_TTL: Final[int] = 300
+
+#: int: Seconds a token PortaBilling confirmed is taken as valid without asking it again.
+#: The token's claims are not signed by anything the adapter can check, so the account
+#: a request acts for comes from PortaBilling (Session/ping), not from the token.
+VERIFIED_TOKEN_TTL: Final[int] = 60
+
+#: int: Upper bound on the confirmed-token cache (one entry per active token).
+VERIFIED_TOKEN_CACHE_MAX: Final[int] = 10000
+
+#: int: A token PortaBilling refuses this close to its own expiry is reported as expired,
+#: not invalid, so that a clock difference makes Core refresh instead of sign out.
+TOKEN_EXPIRY_LEEWAY: Final[int] = 60
 
 #: int: Upper bound on the CRM address cache (one entry per i_customer).
 CRM_HOST_CACHE_MAX: Final[int] = 10_000
@@ -921,6 +934,8 @@ class PortaSwitchAdapter(BSSAdapter):
         Raises:
             WebTritErrorException: If the token is invalid, expired, or cannot be verified.
         """
+        # The token is read, not verified: the adapter has no key to check its signature.
+        # It only tells an expired token (so that Core refreshes) from garbage.
         try:
             data = self._account_api.decode_and_verify_access_token_expiration(access_token)
         except ExpiredSignatureError:
@@ -930,25 +945,55 @@ class PortaSwitchAdapter(BSSAdapter):
                 raise session_upgrade_needed_error()
             raise access_token_invalid_error()
 
-        user_id = data.get("i_account")
-        if user_id is None:
-            # Tokens minted via Session/login_to_realm (e.g. an embedded page
-            # logging the account in through the admin realm) carry no i_account
-            # claim, so the JWT alone cannot identify the session owner. Resolve
-            # it server-side via Session/ping, as pre-1.x versions did (WT-1900).
-            try:
-                session_data = await self._account_api.ping(access_token=access_token)
-            except WebTritErrorException as error:
-                if extract_fault_code(error) == "Client.Session.ping.failed_to_process_access_token":
-                    raise access_token_invalid_error()
+        # Who the token belongs to is asked of PortaBilling (Session/ping), never taken
+        # from the unsigned i_account claim, which anyone can write. A confirmed token is
+        # remembered briefly so that not every request costs a PortaBilling call.
+        key = hashlib.sha256(access_token.encode()).hexdigest()
+        now = time.monotonic()
+        cache = self._verified_tokens_cache()
+        cached = cache.get(key)
+        if cached and cached[1] > now:
+            return SessionInfo(user_id=UserId(cached[0]), access_token=AccessToken(access_token))
 
-                raise error
-
-            user_id = session_data.get("user_id")
-            if not user_id:
+        exp = data.get("exp")
+        try:
+            session_data = await self._account_api.ping(access_token=access_token)
+        except WebTritErrorException as error:
+            if extract_fault_code(error) == "Client.Session.ping.failed_to_process_access_token":
+                if isinstance(exp, (int, float)) and exp - time.time() <= TOKEN_EXPIRY_LEEWAY:
+                    raise access_token_expired_error()
                 raise access_token_invalid_error()
 
+            raise error
+
+        user_id = session_data.get("user_id")
+        claimed = data.get("i_account")
+        # Tokens minted via Session/login_to_realm (e.g. an embedded page logging the
+        # account in through the admin realm) carry no i_account claim (WT-1900).
+        if not user_id or (claimed is not None and str(claimed) != str(user_id)):
+            raise access_token_invalid_error()
+
+        ttl = VERIFIED_TOKEN_TTL
+        if isinstance(exp, (int, float)):
+            ttl = max(min(ttl, exp - time.time()), 0)
+        self._remember_verified_token(key, str(user_id), now + ttl)
         return SessionInfo(user_id=UserId(str(user_id)), access_token=AccessToken(access_token))
+
+    def _verified_tokens_cache(self) -> Dict[str, tuple]:
+        """token hash -> (user id, monotonic expiry) of tokens PortaBilling confirmed."""
+        cache = getattr(self, "_verified_tokens", None)
+        if cache is None:
+            cache = self._verified_tokens = {}
+        return cache
+
+    def _remember_verified_token(self, key: str, user_id: str, until: float) -> None:
+        cache = self._verified_tokens_cache()
+        now = time.monotonic()
+        for k in [k for k, (_, exp) in cache.items() if exp <= now]:
+            del cache[k]
+        while len(cache) >= VERIFIED_TOKEN_CACHE_MAX:
+            del cache[next(iter(cache))]
+        cache[key] = (user_id, until)
 
     async def refresh_session(self, refresh_token: str) -> SessionInfo:
         """Refreshes the PortaSwitch account session.
@@ -1977,11 +2022,38 @@ class PortaSwitchAdapter(BSSAdapter):
         Raises:
             WebTritErrorException: If no account exists with the specified ID.
         """
-        account_info = (await self._admin_api.get_account_info(i_account=int(user_id))).get("account_info")
+        try:
+            i_account = int(str(user_id))
+        except ValueError:
+            raise not_found_contact_error(user_id)
+
+        # The account is read with the admin token, which sees every customer on the
+        # switch: give it out only when the user may see it anyway, i.e. it is in the
+        # user's own contact list (same customer or office hierarchy, same selection
+        # rules). Anything else is "not found", so its existence is not revealed either.
+        caller_id = str(safely_extract_scalar_value(user.user_id))
+        if str(i_account) != caller_id:
+            contacts = await self.retrieve_contacts(session, user)
+            if not any(
+                str(safely_extract_scalar_value(contact.user_id)) == str(i_account)
+                for contact in contacts if contact.user_id
+            ):
+                raise not_found_contact_error(user_id)
+
+        account_info = (await self._admin_api.get_account_info(i_account=i_account)).get("account_info")
         if not account_info:
             raise not_found_contact_error(user_id)
 
-        return Serializer.get_contact_info_by_account(account_info, int(user.user_id))
+        # A phonebook entry can name an account of another customer by its number; the
+        # list shows it, but its record is not handed out by id.
+        caller_info = (await self._admin_api.get_account_info(i_account=int(caller_id))).get("account_info") or {}
+        if caller_info.get("i_customer") is None or account_info.get("i_customer") is None:
+            raise not_found_contact_error(user_id)
+        _, own_customers = await self._get_office_customer_ids(int(caller_info["i_customer"]))
+        if int(account_info["i_customer"]) not in {int(c) for c in own_customers}:
+            raise not_found_contact_error(user_id)
+
+        return Serializer.get_contact_info_by_account(account_info, int(caller_id))
 
     def _call_history_range(
             self, time_from: datetime | None, time_to: datetime | None, time_floor: datetime | None = None
