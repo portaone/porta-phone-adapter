@@ -397,7 +397,8 @@ Checked against the NetSapiens developer sandbox (v45). Things that are easy to 
   and NetSapiens puts the message into the recipient's mailbox. NetSapiens forwards only
   a saved message: an unheard one is saved first, so forwarding marks it heard. Core
   checks the recipient with `GET /user/contacts/{id}` (`retrieve_contact_by_user_id`); a
-  501 there refuses the forward. A Core that keeps its own copy instead asks for mp3,
+  501 there refuses the forward. NetSapiens answers 507 for a full mailbox and for an
+  unknown user alike, so the adapter looks the recipient up first (`_user_exists`). A Core that keeps its own copy instead asks for mp3,
   re-encoded with sox here (the image installs it).
 - **Contacts carry DIDs, history knows the mailbox.** DIDs are not on the users: one
   `/phonenumbers` read per request gives every user's DIDs, put on the user and on the
@@ -416,6 +417,20 @@ Checked against the NetSapiens developer sandbox (v45). Things that are easy to 
   `Accept: application/dialog-info+xml` with 489. Janus now sends the registered
   identity as From (RFC 3261 section 8.1.1.3) and Core sends Accept (RFC 6665 section
   3.1.3); with older ones `sipDialogs` / `sipMwi` do nothing on NetSapiens.
+
+- **API v1 is a translation, not a second adapter.** `netsapiens_v1.NetsapiensV1Backend`
+  answers the v2 requests of `_ns` (and of the v2-only API client calls, through
+  `_find_app_device` / `_domain_users` / `_cdr_rows`) with v1 data in v2 shapes, so a
+  fix of the logic serves both. Easy to break on v1: a voicemail is moved by
+  `audio update` with `new_type` and `index` = the file name with `.wav` (without it
+  NetSapiens answers 202 and does nothing); an agent logs in or out by `agent update`
+  with `device` = `device_aor` = `1001@domain` (with `sip:` NetSapiens creates a second,
+  device agent instead); v1 tokens are opaque, so v1 sessions use the adapter's own
+  access token, and a token with the adapter's `iss` that does not verify is refused
+  here, never sent to NetSapiens. A v1 recording is found by call id alone: the backend
+  serves it only for a call of the user's own history. `cdr2 read` on 42.x answers no
+  rows for a `start_date` without an `end_date` (the v45 sandbox does): always send both. Short domains and the `*` entry
+  (`domain_suffix` required) are for API v1 entries only; v2 entries match exactly.
 
 ## Documentation rules
 
