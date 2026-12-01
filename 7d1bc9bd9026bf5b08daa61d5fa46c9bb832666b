@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "1d8dd8b3_a631ceee",
+        "filename": "app/bss/adapters/portaswitch/stale_ttl_cache.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 29,
+      "author": {
+        "id": 690
+      },
+      "writtenOn": "2026-12-01T21:28:26Z",
+      "side": 1,
+      "message": "[Major] A stale value is served with no age limit, and every replica has its own cache.\n\nThe docstring promises \"serves the last value of the key, however old\". That is fine for the CRM address, but the commit message says the next users are the causes of refusing a call, and for an allow/refuse decision it is risky:\n- If the switch is down for an hour, a replica keeps deciding on hour-old data. It never reads again, because each failure only starts a new retry_after period.\n- The cache lives in the memory of each process. Replica A may have read a value before it changed (e.g. a device limit) and replica B after. Once the switch fails, A and B keep serving different values with no time limit, so the same user is refused or allowed depending on which replica the load balancer picks.\n- A cold replica (new pod after a deploy or scale-out) has nothing cached during a switch outage and raises StaleTtlCacheReadError, while a neighbour serves the stale value. Same request, different outcome again.\n\nSuggestion: add a max_stale parameter (per instance or per call). Past that age the cache raises StaleTtlCacheReadError as well, and the caller decides what \"cannot tell\" means. The CRM lookup can keep None (no limit). Please also state in the class docstring that the cache is per process and is not kept consistent across replicas, so the next author decides on purpose whether their decision can be cached this way.",
+      "revId": "7d1bc9bd9026bf5b08daa61d5fa46c9bb832666b",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    }
+  ]
+}
