@@ -87,6 +87,7 @@ from .exceptions import (
 )
 from .recording_link import RecordingLinkExpired, RecordingLinkInvalid, RecordingLinkSigner
 from .serializer import Serializer
+from .stale_ttl_cache import StaleTtlCache, StaleTtlCacheReadError
 from .types import (
     PortaSwitchSignInCredentialsType,
     PortaSwitchContactsSelectingMode,
@@ -576,10 +577,10 @@ class PortaSwitchAdapter(BSSAdapter):
         Its own method for the same reason as _init_call_queue_state: tests that
         bypass __init__ still get the real attributes.
         """
-        # i_customer -> (monotonic ts, address or None).
-        self._crm_host_cache: Dict[int, tuple] = {}
-        # i_customer -> monotonic ts of the last failed read.
-        self._crm_host_failed_at: Dict[int, float] = {}
+        # i_customer -> address or None.
+        self._crm_host_cache = StaleTtlCache(
+            max_size=CRM_HOST_CACHE_MAX, retry_after=CRM_HOST_RETRY_AFTER, read_timeout=CRM_HOST_READ_TIMEOUT
+        )
 
     def _init_portaswitch_version_cache_state(self) -> None:
         """Sets up the cache of the PortaSwitch release read for call history (WT-2241).
@@ -3409,30 +3410,15 @@ class PortaSwitchAdapter(BSSAdapter):
             return None
 
         i_customer = int(account_info["i_customer"])
-        cached = self._crm_host_cache.get(i_customer)
-        if cached and time.monotonic() - cached[0] < CRM_HOST_CACHE_TTL:
-            return Crm(host=cached[1])
-
-        failed_at = self._crm_host_failed_at.get(i_customer)
-        if failed_at is not None and time.monotonic() - failed_at < CRM_HOST_RETRY_AFTER:
-            return Crm(host=cached[1]) if cached else None
-
         try:
-            host = await asyncio.wait_for(self._customer_crm_host(i_customer, field), CRM_HOST_READ_TIMEOUT)
-        except Exception as e:
-            logging.warning(f"Cannot read the CRM address of i_customer={i_customer}: {e!r}")
-            self._crm_host_failed_at.pop(i_customer, None)
-            self._crm_host_failed_at[i_customer] = time.monotonic()
-            while len(self._crm_host_failed_at) > CRM_HOST_CACHE_MAX:
-                self._crm_host_failed_at.pop(next(iter(self._crm_host_failed_at)))
-            return Crm(host=cached[1]) if cached else None
-
-        self._crm_host_failed_at.pop(i_customer, None)
-        # Re-inserting keeps the dict in store order, so the first key is the stalest.
-        self._crm_host_cache.pop(i_customer, None)
-        self._crm_host_cache[i_customer] = (time.monotonic(), host)
-        while len(self._crm_host_cache) > CRM_HOST_CACHE_MAX:
-            self._crm_host_cache.pop(next(iter(self._crm_host_cache)))
+            host = await self._crm_host_cache.get(
+                i_customer,
+                lambda: self._customer_crm_host(i_customer, field),
+                CRM_HOST_CACHE_TTL,
+                f"the CRM address of i_customer={i_customer}",
+            )
+        except StaleTtlCacheReadError:
+            return None
         return Crm(host=host)
 
     async def _customer_crm_host(self, i_customer: int, field: str) -> Optional[str]:
