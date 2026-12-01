@@ -670,6 +670,8 @@ class SupportedEnum(Enum):
     dial_colleagues_on_extension = "dialColleaguesOnExtension"
     session_auto_terminate = "sessionAutoTerminate"
     transcription = "transcription"
+    # adding this manually
+    call_refusal_causes = "callRefusalCauses"
 
 
 class SystemInfoShowResponse(BaseModel):
@@ -680,7 +682,7 @@ class SystemInfoShowResponse(BaseModel):
     name: str
     supported: List[SupportedEnum] = Field(
         ...,
-        description="A list of supported functionalities by the **Adaptee**.\n\nPossible functionalities values:\n* `signup` - supports the creation of new customer accounts\n* `otpSignin` - allows user authorization via One-Time Password (OTP)\n* `passwordSignin` - allows user authorization using login and password\n* `autoProvision` - allows user authorization using config token\n* `recordings` - provides access to call recordings\n* `callHistory` - provides access to call history\n* `extensions` - retrieves the list of other users (contacts)\n* `conference` - allows merging the calls on two or more lines into an audio conference\n* `conversationMute` - allows silencing new-message notifications of a single chat or SMS conversation\n* `voicemailSave` - allows marking a voicemail message as saved\n* `voicemailTrash` - deleting a voicemail message moves it to a trash it can be restored from\n* `voicemailForward` - allows passing a voicemail message on to another user\n* `voicemailForwardAdaptee` - the **Adaptee** passes a voicemail message on itself, into the recipient's own mailbox; with `voicemailForward` Core then hands a forward over to the **Adaptee** instead of keeping a copy\n* `transcription` - provides the speech-to-text transcription of a call recording\n* `dialColleaguesOnExtension` - a call to a colleague's main or additional number (a DID) is to be placed to the colleague's extension, as the **Adaptee**'s PBX routes a call to a DID like an external one\n",
+        description="A list of supported functionalities by the **Adaptee**.\n\nPossible functionalities values:\n* `signup` - supports the creation of new customer accounts\n* `otpSignin` - allows user authorization via One-Time Password (OTP)\n* `passwordSignin` - allows user authorization using login and password\n* `autoProvision` - allows user authorization using config token\n* `recordings` - provides access to call recordings\n* `callHistory` - provides access to call history\n* `extensions` - retrieves the list of other users (contacts)\n* `conference` - allows merging the calls on two or more lines into an audio conference\n* `conversationMute` - allows silencing new-message notifications of a single chat or SMS conversation\n* `voicemailSave` - allows marking a voicemail message as saved\n* `voicemailTrash` - deleting a voicemail message moves it to a trash it can be restored from\n* `voicemailForward` - allows passing a voicemail message on to another user\n* `voicemailForwardAdaptee` - the **Adaptee** passes a voicemail message on itself, into the recipient's own mailbox; with `voicemailForward` Core then hands a forward over to the **Adaptee** instead of keeping a copy\n* `transcription` - provides the speech-to-text transcription of a call recording\n* `dialColleaguesOnExtension` - a call to a colleague's main or additional number (a DID) is to be placed to the colleague's extension, as the **Adaptee**'s PBX routes a call to a DID like an external one\n* `callRefusalCauses` - tells which SIP response code stands for which reason of refusing an outgoing call\n",
     )
     version: str
 
@@ -1258,6 +1260,56 @@ class UserCallQueuePatchInternalServerErrorResponse(ErrorResponse):
     code: Optional[str] = Field(
         None,
         description="`code` field values that are defined (but can be expanded) are:\n- `external_api_issue`\n- `service_is_read_only`",
+    )
+
+
+# adding this manually
+class CallRefusalCause(BaseModel):
+    """What a SIP response code means when the **Adaptee** refuses an outgoing call."""
+
+    code: int = Field(
+        ge=400,
+        le=699,
+        description="The SIP response code the **Adaptee** answers a refused call with.",
+        example=402,
+    )
+    cause: str = Field(
+        description=(
+            "Why the call was refused. Values that are defined (but can be expanded) are:\n"
+            "- `payment_required` - the user cannot pay for the call\n"
+            "- `destination_not_covered` - the user's plan does not include the destination"
+        ),
+        example="payment_required",
+    )
+
+
+class UserCallRefusalCausesResponse(BaseModel):
+    items: List[CallRefusalCause] = Field(
+        description=(
+            "One entry per SIP response code, each code at most once. Empty when the "
+            "**Adaptee** answers every refusal of this user with the same code."
+        ),
+    )
+
+
+class UserCallRefusalCausesUnauthorizedErrorResponse(ErrorResponse):
+    code: Optional[str] = Field(
+        None,
+        description="`code` field values that are defined (but can be expanded) are:\n- `authorization_header_missing`\n- `bearer_credentials_missing`\n- `access_token_invalid`\n- `access_token_expired`\n- `unknown`",
+    )
+
+
+class UserCallRefusalCausesNotFoundErrorResponse(ErrorResponse):
+    code: Optional[str] = Field(
+        None,
+        description="`code` field values that are defined (but can be expanded) are:\n- `session_not_found`\n- `user_not_found`",
+    )
+
+
+class UserCallRefusalCausesInternalServerErrorResponse(ErrorResponse):
+    code: Optional[str] = Field(
+        None,
+        description="`code` field values that are defined (but can be expanded) are:\n- `external_api_issue`",
     )
 
 
