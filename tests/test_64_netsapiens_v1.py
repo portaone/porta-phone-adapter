@@ -86,6 +86,15 @@ class FakeNetSapiensV1:
         self.token_calls = []
         self.rate_limited = 0
         self.issued = 0
+        # user -> its NetSapiens scope (Office Manager when not set); token -> whose it is
+        self.scopes = {}
+        self.token_user = {}
+        self.refresh_user = {}
+        self.revoked_refresh = set()
+        # the only domain the service account reaches (None: every one)
+        self.service_domain = None
+        # contact presence: 1002 has a registered device
+        self.presence = {"1002": "open"}
 
     def post(self, url, data=None, headers=None, timeout=None, **kw):
         data = dict(data or {})
@@ -98,10 +107,43 @@ class FakeNetSapiensV1:
         if self.rate_limited:
             self.rate_limited -= 1
             return FakeResponse({"code": 429}, 429, headers={"Retry-After": "0"})
-        if auth[len("Bearer "):] not in self.tokens:
+        token = auth[len("Bearer "):]
+        if token not in self.tokens:
             return FakeResponse({"name": "Invalid Token [APP011]"}, 401)
         assert data.get("format") == "json"
+        data["_as"] = self.token_user.get(token, "key")
+        who = data["_as"]
+        scope_error = FakeResponse({"name": "Invalid Scope [APP001]", "message": "Invalid Scope [APP001]"}, 401)
+        if who == "svc" and self.service_domain and self.domain_of(data) != self.service_domain:
+            return scope_error
+        if who not in ("svc", "key") and self.scopes.get(who) in ("Basic User", "Simple User") \
+                and not self.own(who, data):
+            return scope_error
         return self.api(data)
+
+    @staticmethod
+    def domain_of(d):
+        return d.get("domain") or d.get("owner_domain") or d.get("dest_domain") or d.get("uid", "@").split("@")[1]
+
+    @staticmethod
+    def own(user, d):
+        """What a Basic or Simple User may do: only about itself (and its domain's DIDs, its
+        contacts with the domain's users)"""
+        obj, act = d.get("object"), d.get("action")
+        return {
+            ("device", "read"): d.get("owner") == user,
+            ("device", "create"): d.get("uid", "").split("@")[0] == user,
+            ("subscriber", "read"): d.get("user") == user,
+            ("cdr2", "read"): d.get("user") == user,
+            ("recording", "read"): True,
+            ("audio", "read"): d.get("owner") == user,
+            ("audio", "update"): d.get("owner") == user,
+            ("audio", "delete"): d.get("owner") == user,
+            ("phonenumber", "read"): True,
+            ("contact", "read"): d.get("user") == user,
+            ("agent", "read"): d.get("device") == f"{user}@{DOMAIN}",
+            ("agent", "update"): d.get("device_aor") == f"{user}@{DOMAIN}",
+        }.get((obj, act), False)
 
     def oauth(self, d):
         if d.get("client_id") != "cid" or d.get("client_secret") != "csecret":
@@ -113,17 +155,25 @@ class FakeNetSapiensV1:
                 self.issued += 1
                 token = f"tok-{self.issued}"
                 self.tokens.add(token)
+                who = "svc" if (login, password) == self.service else user
+                self.token_user[token] = who
+                self.refresh_user[f"ref-{self.issued}"] = who
                 short = login.split("@")[1]
                 full = DOMAIN if short in (DOMAIN, "pbx") else short
                 return FakeResponse({"access_token": token, "refresh_token": f"ref-{self.issued}",
                                      "expires_in": 3600, "uid": f"{user}@{full}", "domain": full,
                                      "territory": self.territory if (login, password) != self.service else "1234",
-                                     "scope": "Office Manager", "apiversion": "Version: 42.2.4"})
+                                     "scope": self.scopes.get(user, "Office Manager") if who != "svc"
+                                     else "Office Manager", "apiversion": "Version: 42.2.4"})
             return FakeResponse(None, 401, content=b"<response><name>Invalid User Login</name></response>")
-        if d["grant_type"] == "refresh_token" and d.get("refresh_token", "").startswith("ref-"):
+        if d["grant_type"] == "refresh_token" and d.get("refresh_token", "").startswith("ref-") \
+                and d["refresh_token"] not in self.revoked_refresh:
             self.issued += 1
             token = f"tok-{self.issued}"
             self.tokens.add(token)
+            self.token_user[token] = self.refresh_user.get(d["refresh_token"])
+            self.refresh_user[f"ref-{self.issued}"] = self.token_user[token]
+            # as NetSapiens may: no scope in a refresh grant's answer
             return FakeResponse({"access_token": token, "refresh_token": f"ref-{self.issued}", "expires_in": 3600})
         return FakeResponse(None, 400)
 
@@ -180,8 +230,19 @@ class FakeNetSapiensV1:
             return FakeResponse(self.phonenumbers)
         if obj == "callqueue" and act == "read":
             return FakeResponse(self.queues)
+        if obj == "agent" and act == "read" and "device" in d:
+            return FakeResponse([a for rows in self.agents.values() for a in rows if a["device_aor"] == d["device"]])
         if obj == "agent" and act == "read":
             return FakeResponse(self.agents.get(d["queue_name"], []))
+        if obj == "contact" and act == "read":
+            assert d.get("includeDomain") == "yes"
+            users = [{"user": x["user"], "extension": x["user"], "domain": DOMAIN, "first_name": x.get("first_name"),
+                      "last_name": x.get("last_name"), "email": x.get("email"), "tags": "ext,post",
+                      "presence": self.presence.get(x["user"], "inactive")}
+                     for x in self.subscribers if not str(x.get("srv_code") or "").startswith("system-")]
+            personal = {"user": None, "extension": None, "domain": None, "first_name": "Plumber",
+                        "presence": None, "tags": "", "work_phone": "15550199999"}
+            return FakeResponse(users + [personal])
         if obj == "agent" and act == "update":
             for a in self.agents.get(d["queue"], []):
                 if a["device_aor"] == d["device_aor"]:
@@ -627,3 +688,152 @@ class TestDomainsAndLimits:
     def test_rate_limit_wait_is_capped(self):
         assert netsapiens_v1.rate_limit_wait({"Retry-After": "120"}) == netsapiens_v1.RATE_LIMIT_MAX_WAIT
         assert netsapiens_v1.rate_limit_wait({"RateLimit": '"client_minute";r=0;t=3'}) == 3.0
+
+
+def sign_in(adapter, user, password):
+    """A password sign-in, and the first request of the session (which has its token checked)"""
+    session = adapter.authenticate(ExtendedUserInfo(user_id="N/A", login=f"{user}@{DOMAIN}", tenant_id="default"),
+                                   password)
+    adapter.validate_session(token_of(session))
+    return session, UserInfo(user_id=f"{user}@{DOMAIN}")
+
+
+@pytest.fixture
+def basic(ns):
+    """1003 is a Basic User: NetSapiens lets its token read only what is its own"""
+    ns.users = {"1001": "pw1001", "1003": "pw1003"}
+    ns.scopes = {"1003": "Basic User"}
+    return ns
+
+
+def as_who(ns, **match):
+    """Whose credential the requests matching the fields went with"""
+    return [c["_as"] for c in ns.calls if all(c.get(k) == v for k, v in match.items())]
+
+
+class TestOwnToken:
+    def test_a_basic_user_without_a_service_account(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        session, user = sign_in(adapter, "1003", "pw1003")
+        end_user = adapter.retrieve_user(session, user)
+        assert end_user.sip.username == "1003a" and end_user.numbers.main == "+14155550103"
+        # colleagues from its contacts: no system users, no personal contacts, not itself
+        contacts = {c.numbers.ext: c for c in adapter.retrieve_contacts(session, user)}
+        assert set(contacts) == {"1001", "1002"}
+        assert contacts["1002"].numbers.main == "+14155550102"
+        assert contacts["1002"].sip_status.value == "registered"
+        assert contacts["1001"].sip_status.value == "notregistered"
+        assert adapter.retrieve_calls(session, user)[1] == 3
+        assert len(adapter.retrieve_voicemails(session, user).messages) == 3
+        # only its own call queue rows, and it logs itself out with its own token
+        items = adapter.retrieve_call_queues(session, user).items
+        assert [(q.id, q.logged_in, q.agents_total) for q in items] == [("2100", True, 1)]
+        assert not adapter.set_call_queue_login(session, user, "2100", False).logged_in
+        assert ns_agent(basic, "2100", "1003")["entry_option"] == "manual"
+        assert set(c["_as"] for c in basic.calls) == {"1003"}
+        assert [t["username"] for t in basic.token_calls] == [f"1003@{DOMAIN}"]
+
+    def test_a_simple_user_creates_its_app_device(self, monkeypatch, basic):
+        basic.scopes = {"1003": "Simple User"}
+        adapter = make_adapter(monkeypatch, api_key=None, device_filter="w", create_device=True)
+        session, user = sign_in(adapter, "1003", "pw1003")
+        assert adapter.retrieve_user(session, user).sip.username == "1003w"
+        assert as_who(basic, object="device", action="create") == ["1003"]
+
+    def test_a_service_account_is_not_used_for_a_signed_in_user(self, monkeypatch, basic):
+        # even one that reaches the domain: a Basic User sees what its own token lets it see
+        adapter = make_adapter(monkeypatch, api_key=None, service_username="svc@acme", service_password="svc-pw")
+        session, user = sign_in(adapter, "1003", "pw1003")
+        adapter.retrieve_user(session, user)
+        for _ in range(2):
+            contacts = adapter.retrieve_contacts(session, user)
+            assert {c.numbers.ext for c in contacts} == {"1001", "1002"}
+            items = adapter.retrieve_call_queues(session, user).items
+            assert [(q.id, q.agents_total) for q in items] == [("2100", 1)]
+        adapter.retrieve_calls(session, user)
+        assert set(c["_as"] for c in basic.calls) == {"1003"}
+        assert "svc@acme" not in [t["username"] for t in basic.token_calls]
+
+    def test_an_office_manager_reads_its_domain_with_its_own_token(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None, service_username="svc@acme", service_password="svc-pw")
+        session, user = sign_in(adapter, "1001", "pw1001")
+        adapter.retrieve_user(session, user)
+        adapter.retrieve_contacts(session, user)
+        adapter.retrieve_call_queues(session, user)
+        assert set(c["_as"] for c in basic.calls) == {"1001"}
+        assert [t["username"] for t in basic.token_calls] == [f"1001@{DOMAIN}"]
+
+    def test_the_own_view_of_call_queues_is_not_shared(self, monkeypatch, basic):
+        basic.service_domain = "other.example.com"
+        adapter = make_adapter(monkeypatch, api_key=None, service_username="svc@acme", service_password="svc-pw")
+        s3, u3 = sign_in(adapter, "1003", "pw1003")
+        s1, u1 = sign_in(adapter, "1001", "pw1001")
+        assert [q.agents_total for q in adapter.retrieve_call_queues(s3, u3).items] == [1]
+        assert [q.agents_total for q in adapter.retrieve_call_queues(s1, u1).items] == [2]
+        assert [q.agents_total for q in adapter.retrieve_call_queues(s3, u3).items] == [1]
+
+    def test_the_netsapiens_token_is_refreshed_with_the_session(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        session, user = sign_in(adapter, "1003", "pw1003")
+        first = basic.token_user.copy()
+        refreshed = adapter.refresh_session(getattr(session.refresh_token, "root", session.refresh_token))
+        assert basic.token_calls[-1]["grant_type"] == "refresh_token"
+        new = [t for t in basic.token_user if t not in first]
+        assert new and basic.token_user[new[0]] == "1003"
+        # the old NetSapiens token is gone: the new session goes on with the new one
+        for token in first:
+            basic.tokens.discard(token)
+        adapter.validate_session(token_of(refreshed))
+        assert adapter.retrieve_user(refreshed, user).sip.username == "1003a"
+        # the scope the refresh grant did not name is kept: still no domain-wide read
+        assert not [c for c in basic.calls if c.get("object") == "subscriber" and "user" not in c]
+
+    def test_a_refused_refresh_token_ends_the_session(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        session, _ = sign_in(adapter, "1003", "pw1003")
+        basic.revoked_refresh = set(basic.refresh_user)
+        with pytest.raises(WebTritErrorException) as e:
+            adapter.refresh_session(getattr(session.refresh_token, "root", session.refresh_token))
+        assert e.value.code == "refresh_token_invalid"
+
+    def test_a_refused_netsapiens_token_has_core_refresh_the_session(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        session, user = sign_in(adapter, "1003", "pw1003")
+        basic.tokens.clear()
+        with pytest.raises(WebTritErrorException) as e:
+            adapter.retrieve_user(session, user)
+        assert (e.value.status_code, e.value.code) == (401, "access_token_expired")
+
+    def test_another_replica_acts_with_the_token_of_the_session(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        session, user = sign_in(adapter, "1003", "pw1003")
+        other = make_adapter(monkeypatch, api_key=None)
+        other.validate_session(token_of(session))
+        assert other.retrieve_user(session, user).sip.username == "1003a"
+        assert len(basic.token_calls) == 1
+
+    def test_the_netsapiens_tokens_are_sealed_and_the_session_ends_first(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        session, _ = sign_in(adapter, "1003", "pw1003")
+        access = jwt.decode(token_of(session), options={"verify_signature": False})
+        refresh = jwt.decode(getattr(session.refresh_token, "root", session.refresh_token),
+                             options={"verify_signature": False})
+        assert "tok-" not in json.dumps(access) and "ref-" not in json.dumps(refresh)
+        assert access["nst"] and refresh["nsr"]
+        assert access["exp"] - access["iat"] <= 3600 - netsapiens.NS_TOKEN_LEEWAY
+
+    def test_sign_out_forgets_the_netsapiens_token(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        session, user = sign_in(adapter, "1003", "pw1003")
+        assert adapter._actor(f"1003@{DOMAIN}")
+        adapter.close_session(token_of(session))
+        assert adapter._actor(f"1003@{DOMAIN}") is None
+
+    def test_an_entry_needs_no_service_account(self):
+        client = netsapiens.NetsapiensClient(domain=DOMAIN, api_version="v1", client_id="cid", client_secret="cs")
+        assert client.v1_problem() is None
+        assert netsapiens.NetsapiensClient(domain=DOMAIN, api_version="v1").v1_problem()
+
+
+def ns_agent(ns, queue, user):
+    return next(a for a in ns.agents[queue] if a["device_aor"] == f"{user}@{DOMAIN}")

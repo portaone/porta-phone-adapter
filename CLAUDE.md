@@ -375,9 +375,20 @@ Checked against the NetSapiens developer sandbox (v45). Things that are easy to 
   with `device` = `device_aor` = `1001@domain` (with `sip:` NetSapiens creates a second,
   device agent instead); v1 tokens are opaque, so v1 sessions use the adapter's own
   access token, and a token with the adapter's `iss` that does not verify is refused
-  here, never sent to NetSapiens. A v1 recording is found by call id alone: the backend
-  serves it only for a call of the user's own history. `cdr2 read` on 42.x answers no
-  rows for a `start_date` without an `end_date` (the v45 sandbox does): always send both. Short domains and the `*` entry
+  here, never sent to NetSapiens. That token carries the user's own NetSapiens token
+  (and the refresh token its refresh token), sealed with a key derived from
+  `SECRET_KEY_BASE`; `validate_session` hands it to `_ns` through `_user_tokens`, keyed by
+  user, because the adapter methods get only the user id. Every request of a signed-in
+  user goes with it only (`_as_user`), never with the admin credential, which serves only
+  requests without a signed-in user (SSO); a read of the whole domain (`_domain_call`) only
+  for Office Manager / Reseller / Super User scope, else the user's own view, which is
+  cached per user (`per_user`, also in `_call_queues_cache`) and never
+  served to another user. A scope refusal is 403, or 401 with "Invalid Scope [APP001]"
+  (42.x); a 401 without it refuses the token itself (`UserTokenRefused` ->
+  `access_token_expired`) - do not merge the two. A Basic User's token needs `user` on
+  `recording read` and `device=<user>@<domain>` without `sip:` on `agent read`. A v1
+  recording is found by call id alone: the backend serves it only for a call of the
+  user's own history. `cdr2 read` on 42.x answers no rows for a `start_date` without an `end_date` (the v45 sandbox does): always send both. Short domains and the `*` entry
   (`domain_suffix` required) are for API v1 entries only; v2 entries match exactly.
 
 ## Documentation rules
