@@ -1,5 +1,7 @@
+import base64
 import hashlib
 import hmac
+import json
 import logging
 import math
 import re
@@ -15,6 +17,7 @@ from urllib.parse import quote
 
 import requests
 import jwt
+from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, Field, ValidationError
 
 from app_config import AppConfig
@@ -33,8 +36,8 @@ from bss.types import (Capabilities, UserInfo, EndUser, ContactInfo,
 from report_error import WebTritErrorException, raise_webtrit_error
 from request_trace import sanitize_data
 from bss.adapters import netsapiens_v1
-from bss.adapters.netsapiens_v1 import (NetsapiensV1Backend, account_blocked, random_sip_password,
-                                        with_rate_limit_retry)
+from bss.adapters.netsapiens_v1 import (Actor, NetsapiensV1Backend, UserTokenRefused, account_blocked,
+                                        random_sip_password, with_rate_limit_retry)
 
 VERSION = "0.6.0"
 
@@ -48,6 +51,9 @@ CALL_QUEUE_APPLY_WINDOW = 10
 # availability types of an agent that NetSapiens dispatches calls to; "manual" (logged out,
 # though it may still take a single call) and "disabled" count as logged out
 AGENT_LOGGED_IN = ("automatic", "offnet-automatic")
+# an API v1 session ends this long before the user's NetSapiens token, so Core refreshes it
+# (and the adapter gets a new NetSapiens token) before NetSapiens refuses the old one
+NS_TOKEN_LEEWAY = 60
 
 
 # Interface to Netsapiens cloud PBX https://docs.ns-api.com/reference/
@@ -89,8 +95,10 @@ class NetsapiensClient(BaseModel):
                                              description="NetSapiens API the adapter uses: v2, or v1 for "
                                                          "systems older than v44 that have no API v2")
     service_username: Optional[str] = Field(default=None,
-                                            description="API v1 without an API key: a user of Office "
-                                                        "Manager or Reseller scope the adapter acts as")
+                                            description="API v1, optional: a user of Office Manager or "
+                                                        "Reseller scope for what a user's own token may "
+                                                        "not read (a Basic User and its domain's users, "
+                                                        "devices, call queues) and for SSO sessions")
     service_password: Optional[str] = Field(default=None, repr=False)
     domain_suffix: Optional[str] = Field(default=None,
                                          description="API v1 entry for any domain (\"*\"): the domains it "
@@ -109,8 +117,10 @@ class NetsapiensClient(BaseModel):
 
     def v1_problem(self) -> Optional[str]:
         """What keeps an API v1 entry from working, or None"""
-        if not self.api_key and not (self.service_username and self.service_password and self.has_oauth_client):
-            return "neither api_key nor service_username / service_password with client_id / client_secret"
+        if not self.api_key and not self.has_oauth_client:
+            return "neither api_key nor client_id / client_secret"
+        if self.service_username and not (self.service_password and self.has_oauth_client):
+            return "service_username without service_password or client_id / client_secret"
         if self.domain == "*" and not self.domain_suffix:
             return "domain \"*\" without domain_suffix"
         return None
@@ -404,8 +414,10 @@ class NetsapiensAdapter(BSSAdapter):
         - api_version
             "v2" (default) or "v1", for NetSapiens systems older than v44
         - service_username, service_password
-            API v1 without an API key: a user (Office Manager or Reseller scope) the adapter
-            acts as through the OAuth client
+            API v1, optional: a user (Office Manager or Reseller scope) the adapter acts as
+            through the OAuth client where a user's own token may not (a Basic or Simple User
+            and its domain's users, devices and call queues; SSO sessions, which have no
+            NetSapiens token of the user)
         - create_device
             create the user's app device when it is missing. Default: false
         A domain of "*" serves every domain the credential of the entry reaches.
@@ -466,10 +478,17 @@ class NetsapiensAdapter(BSSAdapter):
         if not self.refresh_key:
             logging.warning("SECRET_KEY_BASE is not set: sessions cannot be refreshed, "
                             "users will sign in again when their NetSapiens token expires")
-        # API v1 has no token a user can be acted for with: there the app's access token is
-        # signed by the adapter too, and NetSapiens is reached with the entry's admin credential
+        # API v1 tokens are opaque: there the app's access token is signed by the adapter too, and
+        # carries the user's own NetSapiens token (its refresh token, the refresh token), sealed
+        # with a key of its own; any replica, also after a restart, acts as the user with it
         self.access_key = hmac.new(secret.encode(), b"netsapiens-access-token",
                                    hashlib.sha256).digest() if secret else None
+        self.ns_box = Fernet(base64.urlsafe_b64encode(hmac.new(
+            secret.encode(), b"netsapiens-user-token", hashlib.sha256).digest())) if secret else None
+        # user_id -> {NetSapiens token: (scope, valid until)}: the tokens of the sessions a
+        # request came with, for the requests the adapter makes on the user's behalf
+        self._user_tokens: Dict[str, Dict[str, Tuple[str, float]]] = {}
+        self._user_tokens_lock = threading.Lock()
         self.access_ttl = int(config.get_conf_val("Netsapiens", "Access", "Token", "TTL", default=3600))
         self._v1_backends: Dict[int, NetsapiensV1Backend] = {}
         if any(c.is_v1 for c in self.clients.values()) and not self.access_key:
@@ -477,6 +496,9 @@ class NetsapiensAdapter(BSSAdapter):
         for domain, c in self.clients.items():
             if c.is_v1 and (problem := c.v1_problem()):
                 logging.error(f"NetSapiens API v1 entry {domain} cannot work: {problem}")
+            elif c.is_v1 and not self._v1(c).has_admin:
+                logging.info(f"NetSapiens API v1 entry {domain} has no service account: "
+                             f"sign-in with an SSO token cannot work")
         self.refresh_ttl = int(config.get_conf_val("Sessions", "Refresh", "Expiration",
                                                    default=24 * 365)) * 3600
         # token -> (user_id, cached until): NetSapiens already confirmed whose token it is
@@ -494,11 +516,11 @@ class NetsapiensAdapter(BSSAdapter):
         self.tab_audience = config.get_conf_val("Netsapiens", "Tab", "Token", "Audience", default="") or self.sso_issuer
         self.tab_ttl = int(config.get_conf_val("Netsapiens", "Tab", "Token", "TTL", default=600))
         self._used_jti = {}
-        # domain -> (read at, queues by id, agent rows)
-        self._call_queues_cache: Dict[str, tuple] = {}
+        # domain, or (domain, user_id) for a user's own view -> (read at, queues by id, agent rows)
+        self._call_queues_cache: Dict[object, tuple] = {}
         self._call_queues_lock = threading.Lock()
         # domain -> the lock of its one read at a time
-        self._call_queue_read_locks: Dict[str, threading.Lock] = {}
+        self._call_queue_read_locks: Dict[object, threading.Lock] = {}
         # user id -> (read at, its agent ids)
         self._agent_ids_cache: Dict[str, tuple] = {}
         # (domain, queue, agent) -> (state asked for, until): changes NetSapiens has yet to show
@@ -620,8 +642,16 @@ class NetsapiensAdapter(BSSAdapter):
         answered through v1 with the same shapes"""
         _, domain = self.split_uid(user_id)
         client = self._client_for(domain)
-        if client and client.is_v1 and (client.api_key or client.service_username):
-            return self._v1(client).request(method, domain, path, json_body=kw.get("json"), params=kw.get("params"))
+        if client and client.is_v1:
+            actor = self._actor(user_id)
+            try:
+                return self._v1(client).request(method, domain, path, json_body=kw.get("json"),
+                                                params=kw.get("params"), actor=actor)
+            except UserTokenRefused as e:
+                # revoked, or NetSapiens restarted: Core refreshes the session, which gets a new one
+                logging.info(f"{e} ({user_id})")
+                self._forget_user_token(user_id, actor.token)
+                raise_webtrit_error(401, error_message="Access token expired", extra_error_code="access_token_expired")
         if not client or not client.api_key:
             raise_webtrit_error(500, error_message=f"No API key configured for the NetSapiens domain {domain}")
         url = f"{client.api_server.rstrip('/')}/ns-api/v2/domains/{domain}{path}"
@@ -672,7 +702,7 @@ class NetsapiensAdapter(BSSAdapter):
                 logging.warning(f"Sign-in of {user_id} refused: not a user of the domains this adapter serves")
                 raise WebTritErrorException(status_code=401, error_message="User authentication error")
             user.user_id = user_id
-            return self._v1_session(user_id)
+            return self._v1_session(user_id, data)
         token_data = self.api_client.login(NetsapiensUser(
             user_id=user.login,
             password=password,
@@ -726,18 +756,68 @@ class NetsapiensAdapter(BSSAdapter):
         token_data = self.api_client.login_delegated(NetsapiensUser(user_id=user_id, ns_client=client))
         return self._make_session(user_id, token_data)
 
-    def _v1_session(self, user_id: str) -> SessionInfo:
-        """A session of an API v1 user: an access token signed by the adapter (v1 gives no token
-        to act for a user without its password), refreshed like the others"""
+    def _v1_session(self, user_id: str, ns: Optional[dict] = None) -> SessionInfo:
+        """A session of an API v1 user: an access token signed by the adapter (v1 tokens are
+        opaque), refreshed like the others. With `ns`, the user's own NetSapiens token data
+        (password or refresh grant), the access token carries the NetSapiens token and ends
+        before it, and the refresh token carries the NetSapiens refresh token. Without it (SSO,
+        no password) the entry's service account acts for the user"""
         if not self.access_key:
             raise_webtrit_error(500, error_message="SECRET_KEY_BASE is not set: cannot start a session")
         now = int(time.time())
-        expires_at = datetime.fromtimestamp(now + self.access_ttl)
-        claims = {"iss": "webtrit-netsapiens-adapter", "aud": "access", "sub": user_id,
-                  "iat": now, "exp": now + self.access_ttl}
+        ttl = self.access_ttl
+        claims = {"iss": "webtrit-netsapiens-adapter", "aud": "access", "sub": user_id}
+        refresh_extra = None
+        if ns and ns.get("access_token"):
+            scope = str(ns.get("scope") or "")
+            ns_ttl = int(ns.get("expires_in") or 3600) if str(ns.get("expires_in") or "").isdigit() else 3600
+            ttl = max(min(ttl, ns_ttl - NS_TOKEN_LEEWAY), 30)
+            claims["nst"] = self._seal({"t": ns["access_token"], "s": scope})
+            self._remember_user_token(user_id, ns["access_token"], scope, now + ttl)
+            if ns.get("refresh_token"):
+                refresh_extra = {"nsr": self._seal({"r": ns["refresh_token"], "s": scope})}
+        claims.update(iat=now, exp=now + ttl)
         token = jwt.encode(claims, self.access_key, algorithm="HS256")
-        return SessionInfo(user_id=user_id, access_token=token, refresh_token=self._refresh_token(user_id),
-                           expires_at=expires_at, expires_in=self.access_ttl)
+        return SessionInfo(user_id=user_id, access_token=token,
+                           refresh_token=self._refresh_token(user_id, refresh_extra),
+                           expires_at=datetime.fromtimestamp(now + ttl), expires_in=ttl)
+
+    def _seal(self, value: dict) -> str:
+        return self.ns_box.encrypt(json.dumps(value).encode()).decode()
+
+    def _unseal(self, text) -> Optional[dict]:
+        if not text or not self.ns_box:
+            return None
+        try:
+            value = json.loads(self.ns_box.decrypt(str(text).encode()))
+        except (InvalidToken, ValueError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _remember_user_token(self, user_id: str, token: str, scope: str, until: float):
+        key = user_id.lower()
+        with self._user_tokens_lock:
+            now = time.time()
+            for uid in [u for u, tokens in self._user_tokens.items()
+                        if not any(t[1] > now for t in tokens.values())]:
+                del self._user_tokens[uid]
+            tokens = {t: v for t, v in self._user_tokens.get(key, {}).items() if v[1] > now}
+            tokens[token] = (scope, until)
+            self._user_tokens[key] = tokens
+
+    def _forget_user_token(self, user_id: str, token: str):
+        with self._user_tokens_lock:
+            self._user_tokens.get(user_id.lower(), {}).pop(token, None)
+
+    def _actor(self, user_id: str) -> Optional[Actor]:
+        """The user acting with its own NetSapiens token: the one of its sessions valid longest"""
+        with self._user_tokens_lock:
+            now = time.time()
+            valid = [(v[1], t, v[0]) for t, v in self._user_tokens.get(user_id.lower(), {}).items() if v[1] > now]
+        if not valid:
+            return None
+        _, token, scope = max(valid)
+        return Actor(user_id, token, scope)
 
     def _v1_access(self, token: str) -> Optional[SessionInfo]:
         """The session of an access token the adapter signed, or None when it is not one"""
@@ -755,6 +835,8 @@ class NetsapiensAdapter(BSSAdapter):
         client = self._client_for(self.split_uid(user_id)[1])
         if not client or not client.is_v1:
             raise_webtrit_error(401, error_message="Invalid access token", extra_error_code="access_token_invalid")
+        if (ns := self._unseal(claims.get("nst"))) and ns.get("t"):
+            self._remember_user_token(user_id, ns["t"], str(ns.get("s") or ""), int(claims["exp"]))
         return SessionInfo(user_id=user_id, access_token=token,
                            expires_at=datetime.fromtimestamp(int(claims["exp"])))
 
@@ -791,12 +873,12 @@ class NetsapiensAdapter(BSSAdapter):
                            refresh_token=self._refresh_token(user_id),
                            expires_at=expires_at, expires_in=expires_in)
 
-    def _refresh_token(self, user_id: str) -> Optional[str]:
+    def _refresh_token(self, user_id: str, extra: Optional[dict] = None) -> Optional[str]:
         if not self.refresh_key:
             return None
         now = int(time.time())
         claims = {"iss": "webtrit-netsapiens-adapter", "aud": "refresh", "sub": user_id,
-                  "iat": now, "exp": now + self.refresh_ttl}
+                  "iat": now, "exp": now + self.refresh_ttl, **(extra or {})}
         return jwt.encode(claims, self.refresh_key, algorithm="HS256")
 
     def _remember_token(self, user_id: str, token: str, expires_at: datetime):
@@ -880,16 +962,7 @@ class NetsapiensAdapter(BSSAdapter):
         if not client:
             raise_webtrit_error(401, error_message="Invalid refresh token", extra_error_code="refresh_token_invalid")
         if client.is_v1:
-            # NetSapiens is not asked for a token here, so ask it whether the user still exists
-            uid, domain = self.split_uid(user_id)
-            status, subscriber = self._v1(client).subscriber(domain, uid)
-            if status != 200:
-                raise_webtrit_error(500, error_message=f"NetSapiens did not confirm {user_id}: HTTP {status}",
-                                    extra_error_code="external_api_issue")
-            if not subscriber or account_blocked(subscriber):
-                raise_webtrit_error(401, error_message=f"NetSapiens has no active user {user_id}",
-                                    extra_error_code="refresh_token_invalid")
-            return self._v1_session(user_id)
+            return self._refresh_v1(user_id, client, self._unseal(claims.get("nsr")))
         try:
             token_data = self.api_client.login_delegated(NetsapiensUser(user_id=user_id, ns_client=client))
         except WebTritErrorException:
@@ -897,9 +970,54 @@ class NetsapiensAdapter(BSSAdapter):
                                 extra_error_code="refresh_token_invalid")
         return self._make_session(user_id, token_data)
 
+    def _refresh_v1(self, user_id: str, client: NetsapiensClient, ns_refresh: Optional[dict]) -> SessionInfo:
+        """A new session of an API v1 user. With the user's NetSapiens refresh token, a new
+        NetSapiens token (a refused refresh token ends the session); without one (SSO, a
+        session from before) the service account confirms the user still exists"""
+        uid, domain = self.split_uid(user_id)
+        backend = self._v1(client)
+        actor, data = None, None
+        if ns_refresh and ns_refresh.get("r") and client.has_oauth_client:
+            try:
+                status, data = backend.refresh_grant(ns_refresh["r"])
+            except requests.RequestException as e:
+                logging.warning(f"Could not refresh the NetSapiens token of {user_id}: {e}")
+                raise_webtrit_error(500, error_message="NetSapiens is not available",
+                                    extra_error_code="external_api_issue")
+            if not data:
+                if status in (400, 401, 403):
+                    raise_webtrit_error(401, error_message=f"NetSapiens refused to refresh the token of {user_id}",
+                                        extra_error_code="refresh_token_invalid")
+                raise_webtrit_error(500, error_message=f"NetSapiens did not refresh the token of {user_id}: "
+                                                       f"HTTP {status}", extra_error_code="external_api_issue")
+            # a refresh grant may name neither a new refresh token nor the scope: keep the old ones
+            data = dict(data, refresh_token=data.get("refresh_token") or ns_refresh["r"],
+                        scope=data.get("scope") or ns_refresh.get("s") or "")
+            actor = Actor(user_id, data["access_token"], data["scope"])
+        try:
+            status, subscriber = backend.subscriber(domain, uid, actor)
+        except UserTokenRefused:
+            raise_webtrit_error(401, error_message=f"NetSapiens refused the new token of {user_id}",
+                                extra_error_code="refresh_token_invalid")
+        if status != 200:
+            raise_webtrit_error(500, error_message=f"NetSapiens did not confirm {user_id}: HTTP {status}",
+                                extra_error_code="external_api_issue")
+        if not subscriber or account_blocked(subscriber):
+            raise_webtrit_error(401, error_message=f"NetSapiens has no active user {user_id}",
+                                extra_error_code="refresh_token_invalid")
+        return self._v1_session(user_id, data)
+
     def close_session(self, access_token: str) -> bool:
         """Nothing is stored to remove: forget the token here, NetSapiens ends it at its expiry"""
         token = str(access_token)
+        if self.access_key:
+            try:
+                claims = jwt.decode(token, self.access_key, algorithms=["HS256"], audience="access",
+                                    issuer="webtrit-netsapiens-adapter")
+            except jwt.PyJWTError:
+                claims = {}
+            if (ns := self._unseal(claims.get("nst"))) and ns.get("t"):
+                self._forget_user_token(claims.get("sub", ""), ns["t"])
         with self._checked_lock:
             cached = self._checked_tokens.pop(token, None)
         if cached:
@@ -945,8 +1063,12 @@ class NetsapiensAdapter(BSSAdapter):
         if not device:
             raise WebTritErrorException(status_code=404, error_message=f"User with ID {user.user_id} not found")
 
-        # need to append the info like email address from contacts
-        ext_list = self._domain_users(user.user_id)
+        # need to append the info like email address from contacts; without it the user still signs in
+        try:
+            ext_list = self._domain_users(user.user_id)
+        except WebTritErrorException as e:
+            logging.warning(f"Could not read the users of the domain of {user.user_id}: {e}")
+            ext_list = []
         if ext_list:
             # we need to find the correct "device" entry in the list
             for ext in ext_list:
@@ -1422,14 +1544,15 @@ class NetsapiensAdapter(BSSAdapter):
         return r.status_code != 404
 
     # ------------------------------------------------------------------ call queues
-    def _call_queue_read(self, user_id: str, path: str) -> list:
-        """A list of the user's domain, or [] when the domain key may not read it"""
+    def _call_queue_read(self, user_id: str, path: str) -> Tuple[list, bool]:
+        """A list of the user's domain, or [] when the domain key may not read it; and whether
+        it is only the user's own view (API v1, a user that may not read the domain's queues)"""
         try:
             r = self._ns("GET", user_id, path)
             if r.status_code in (403, 404):
                 # a key without the call center scope: no queues, so the screen is hidden
                 logging.warning(f"NetSapiens answered HTTP {r.status_code} on {path}: no call queues shown")
-                return []
+                return [], False
             if r.status_code != 200:
                 raise_webtrit_error(500, error_message=f"NetSapiens did not list {path[1:]}: HTTP {r.status_code}",
                                     extra_error_code="external_api_issue")
@@ -1438,33 +1561,45 @@ class NetsapiensAdapter(BSSAdapter):
             logging.warning(f"Could not read {path} from NetSapiens: {e}")
             raise_webtrit_error(500, error_message=f"NetSapiens did not list {path[1:]}",
                                 extra_error_code="external_api_issue")
-        return body if isinstance(body, list) else []
+        return (body if isinstance(body, list) else []), bool(getattr(r, "per_user", False))
+
+    def _call_queue_key(self, user_id: str):
+        """Whose call queue rows a user gets: its domain's, shared by its users, or (API v1, a
+        user that may not read the domain's queues) its own, never shown to another user"""
+        _, domain = self.split_uid(user_id)
+        client = self._client_for(domain)
+        if client and client.is_v1 and not self._v1(client).reads_domain(domain, self._actor(user_id)):
+            return domain, user_id.lower()
+        return domain
 
     def _call_queue_rows(self, user_id: str, fresh: bool = False) -> Tuple[Dict[str, dict], List[dict]]:
         """The queues of the user's domain by id, and every agent row of it (one per agent and queue).
         One read at a time per domain: the polls that miss the cache together wait for it."""
-        _, domain = self.split_uid(user_id)
+        key = self._call_queue_key(user_id)
         with self._call_queues_lock:
-            cached = self._call_queues_cache.get(domain)
+            cached = self._call_queues_cache.get(key)
             if cached and not fresh and time.monotonic() - cached[0] < CALL_QUEUES_CACHE_TTL:
                 return cached[1], cached[2]
-            read_lock = self._call_queue_read_locks.setdefault(domain, threading.Lock())
+            read_lock = self._call_queue_read_locks.setdefault(key, threading.Lock())
         with read_lock:
             with self._call_queues_lock:
-                cached = self._call_queues_cache.get(domain)
+                cached = self._call_queues_cache.get(key)
                 if cached and not fresh and time.monotonic() - cached[0] < CALL_QUEUES_CACHE_TTL:
                     return cached[1], cached[2]
             read_at = time.monotonic()
-            queue_list = self._call_queue_read(user_id, "/callqueues")
+            queue_list, per_user = self._call_queue_read(user_id, "/callqueues")
             queues = {str(q.get("callqueue")): q for q in queue_list if q.get("callqueue") is not None}
             # per queue: the domain's /agents lists the agents of one queue only
-            agents = [
-                row
-                for queue in queues
-                for row in self._call_queue_read(user_id, f"/callqueues/{quote(queue, safe='')}/agents")
-            ]
+            agents = []
+            for queue in queues:
+                rows, own = self._call_queue_read(user_id, f"/callqueues/{quote(queue, safe='')}/agents")
+                agents.extend(rows)
+                per_user = per_user or own
+            if per_user and key == self.split_uid(user_id)[1]:
+                # the domain's read was refused on the way: the user's own view is not the domain's
+                key = (key, user_id.lower())
             with self._call_queues_lock:
-                self._call_queues_cache[domain] = (read_at, queues, agents)
+                self._call_queues_cache[key] = (read_at, queues, agents)
         return queues, agents
 
     def _agent_ids(self, user_id: str, strict: bool = False) -> set:
