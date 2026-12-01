@@ -1,4 +1,5 @@
 import base64
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ from bss.types import (
     VoicemailMessageAttachment,
     Direction,
     CallQueue,
+    CallRefusalCause,
 )
 from .types import PortaSwitchExtensionType, PortaSwitchMailboxMessageFlag
 
@@ -40,6 +42,32 @@ BILLING_MODEL_MAP: dict = {
 #: str: Joins the two PortaBilling keys inside a WebTrit recording_id (WT-1963).
 #: Not a character `h323_conf_id` (hex quads and spaces) or a number can contain.
 RECORDING_ID_SEPARATOR: str = "|"
+
+#: dict: The causes of refusing an outgoing call the clients are told about, each with
+#: the PortaBilling explanation ids that mean it. The ids are the ones a Voice calls
+#: service policy maps to SIP response codes in `sip.response_code_overrides`. An id
+#: listed nowhere here has no cause. To teach the adapter a new id or a new cause, add
+#: it here and nowhere else.
+CALL_REFUSAL_CAUSE_EXPLANATIONS: dict = {
+    "destination_not_covered": ("cld_blocked",),
+    "payment_required": (
+        "zero_balance",
+        "insufficient_balance",
+        "credit_limit",
+        "funds_locked",
+        "spend_limit_exceeded",
+    ),
+}
+
+#: dict: The same table read the other way: explanation id -> cause.
+_CALL_REFUSAL_CAUSE_BY_EXPLANATION: dict = {
+    explanation: cause
+    for cause, explanations in CALL_REFUSAL_CAUSE_EXPLANATIONS.items()
+    for explanation in explanations
+}
+
+#: str: The service feature of an account that names its Voice calls service policy.
+VOICE_SERVICE_POLICY_FEATURE: str = "voice_service_policy"
 
 _EMAIL_ADAPTER = TypeAdapter(EmailStr)
 
@@ -331,6 +359,80 @@ class Serializer:
             agents_logged_in=sum(1 for ext in members if ext.get("hunt_active") == "Y"),
             callers_waiting=callers_waiting,
         )
+
+    @staticmethod
+    def voice_service_policy_id(account_info: dict) -> Optional[int]:
+        """The Voice calls service policy in effect for an account, None when it has none.
+
+        Parameters:
+            account_info: dict: An account as returned by Account/get_account_info
+                with its service features.
+
+        Returns:
+            Optional[int]: The i_service_policy, or None.
+        """
+        for feature in account_info.get("service_features") or []:
+            if feature.get("name") != VOICE_SERVICE_POLICY_FEATURE:
+                continue
+            if feature.get("effective_flag_value") == "N":
+                return None
+            for attribute in feature.get("attributes") or []:
+                if attribute.get("name") != "id":
+                    continue
+                values = attribute.get("effective_values") or []
+                try:
+                    return int(values[0]) if values and values[0] is not None else None
+                except (TypeError, ValueError):
+                    logging.warning(f"Ignoring a service policy id that is not a number: {values[0]!r}")
+                    return None
+        return None
+
+    @staticmethod
+    def get_call_refusal_causes(service_policy_info: dict) -> list[CallRefusalCause]:
+        """Forms the SIP response code -> cause list out of a Voice calls service policy.
+
+        The policy holds the rules the other way round, explanation id -> code, in its
+        `sip.response_code_overrides` attribute, each rule a JSON string. A code is
+        reported only when it can mean one cause: a code shared by ids of different
+        causes, or by an id with a cause and an id without one, is left out. A rule
+        that cannot be read, or whose code is not a SIP failure code, is skipped.
+
+        Parameters:
+            service_policy_info: dict: A policy as returned by
+                ServicePolicy/get_service_policy_info.
+
+        Returns:
+            list[CallRefusalCause]: One entry per code, ordered by code.
+        """
+        causes_by_code: dict[int, set] = {}
+        for attribute in service_policy_info.get("attributes") or []:
+            if attribute.get("group_name") != "sip" or attribute.get("name") != "response_code_overrides":
+                continue
+            for value in attribute.get("values") or []:
+                try:
+                    rule = json.loads(value) if isinstance(value, str) else value
+                    explanation = rule["id"]
+                    code = rule["sip_response_code"]
+                    if not isinstance(explanation, str) or isinstance(code, bool):
+                        raise ValueError("unexpected type of id or sip_response_code")
+                    code = int(code)
+                except (TypeError, ValueError, KeyError) as e:
+                    logging.debug(f"Ignoring a response code override that cannot be read: {value!r} ({e!r})")
+                    continue
+                if not 400 <= code <= 699:
+                    logging.debug(f"Ignoring a response code override outside 400-699: {value!r}")
+                    continue
+                causes_by_code.setdefault(code, set()).add(_CALL_REFUSAL_CAUSE_BY_EXPLANATION.get(explanation))
+
+        items = []
+        for code in sorted(causes_by_code):
+            causes = causes_by_code[code]
+            cause = next(iter(causes))
+            if len(causes) > 1:
+                logging.debug(f"Leaving out SIP code {code}: its explanation ids do not share one cause")
+            elif cause is not None:
+                items.append(CallRefusalCause(code=code, cause=cause))
+        return items
 
     @staticmethod
     def get_voicemail_message(mailbox_message: dict) -> VoicemailMessage:

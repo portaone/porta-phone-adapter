@@ -41,6 +41,8 @@ from bss.types import (
     VoicemailMessageType,
     CallQueue,
     UserCallQueuesResponse,
+    CallRefusalCause,
+    UserCallRefusalCausesResponse,
     UserEventGroup,
     UserEventType,
 )
@@ -176,6 +178,18 @@ CRM_HOST_READ_TIMEOUT: Final[int] = 5
 #: int: Seconds a company's CRM address is not read again after a failed read, so a switch in
 #: trouble is not asked, and waited for, on every user info.
 CRM_HOST_RETRY_AFTER: Final[int] = 30
+
+#: int: Upper bound on each of the two caches behind the causes of refusing a call (one
+#: entry per i_account, one per i_service_policy). How long an entry is reused is a
+#: setting: CALL_REFUSAL_POLICY_CACHE_TTL and CALL_REFUSAL_CAUSES_CACHE_TTL.
+CALL_REFUSAL_CAUSES_CACHE_MAX: Final[int] = 10_000
+
+#: int: Seconds each of the two reads behind the causes of refusing a call may take.
+CALL_REFUSAL_CAUSES_READ_TIMEOUT: Final[int] = 5
+
+#: int: Seconds an account's policy, or a policy's rules, are not read again after a
+#: failed read, so a switch in trouble is not asked, and waited for, on every request.
+CALL_REFUSAL_CAUSES_RETRY_AFTER: Final[int] = 30
 
 #: int: PortaBilling's i_office_type of a branch office, which takes its main office's
 #: CRM address when its own field is blank.
@@ -395,6 +409,11 @@ class PortaSwitchAdapter(BSSAdapter):
         # Speech-to-text of a call recording. A PortaSwitch service feature the
         # deployment pays for, so it is off unless switched on (WT-1963).
         Capabilities.transcription,
+        # Which SIP response code stands for which reason of refusing an outgoing
+        # call, read from the account's Voice calls service policy. Only tells
+        # anything where the operator overrode the codes there, so it is off unless
+        # switched on.
+        Capabilities.call_refusal_causes,
     ]
     # Which mailbox flag backs each patchable voicemail attribute (WT-1878).
     VOICEMAIL_PATCH_FLAGS: Final[dict[str, PortaSwitchMailboxMessageFlag]] = {
@@ -470,6 +489,7 @@ class PortaSwitchAdapter(BSSAdapter):
         self._init_env_email_cache_state()
         self._init_device_limits_cache_state()
         self._init_crm_host_cache_state()
+        self._init_call_refusal_causes_cache_state()
         self._init_portaswitch_version_cache_state()
 
         self._otp_storage = configure_otp_storage(self._otp_settings)
@@ -545,6 +565,22 @@ class PortaSwitchAdapter(BSSAdapter):
         self._crm_host_cache: Dict[int, tuple] = {}
         # i_customer -> monotonic ts of the last failed read.
         self._crm_host_failed_at: Dict[int, float] = {}
+
+    def _init_call_refusal_causes_cache_state(self) -> None:
+        """Sets up the caches behind the causes of refusing an outgoing call.
+
+        Its own method for the same reason as _init_call_queue_state: tests that
+        bypass __init__ still get the real attributes.
+        """
+        # i_account -> (monotonic ts, i_service_policy or None).
+        self._call_refusal_policy_cache: Dict[int, tuple] = {}
+        # i_account -> monotonic ts of the last failed read.
+        self._call_refusal_policy_failed_at: Dict[int, float] = {}
+        # i_service_policy -> (monotonic ts, list of CallRefusalCause). Kept apart
+        # because one policy read serves every account the policy is assigned to.
+        self._call_refusal_causes_cache: Dict[int, tuple] = {}
+        # i_service_policy -> monotonic ts of the last failed read.
+        self._call_refusal_causes_failed_at: Dict[int, float] = {}
 
     def _init_portaswitch_version_cache_state(self) -> None:
         """Sets up the cache of the PortaSwitch release read for call history (WT-2241).
@@ -3250,6 +3286,112 @@ class PortaSwitchAdapter(BSSAdapter):
         while len(self._crm_host_cache) > CRM_HOST_CACHE_MAX:
             self._crm_host_cache.pop(next(iter(self._crm_host_cache)))
         return Crm(host=host)
+
+    async def retrieve_call_refusal_causes(
+        self, session: SessionInfo, user: UserInfo
+    ) -> UserCallRefusalCausesResponse:
+        """Returns which SIP response code stands for which reason of refusing the
+        account's outgoing call.
+
+        PortaSIP answers every refusal with 403 unless the account's Voice calls service
+        policy overrides the code per reason (`sip.response_code_overrides`), and what
+        the operator entered there is what this reads.
+
+        Parameters:
+            session (SessionInfo): The session of the PortaSwitch account.
+            user (UserInfo): The information about the PortaSwitch account.
+
+        Returns:
+            UserCallRefusalCausesResponse: One entry per code that means one cause.
+                Empty when the account has no policy or the policy overrides nothing.
+
+        Raises:
+            WebTritErrorException: If the session is invalid, or PortaSwitch cannot be
+                read and no earlier answer is known - an empty list would tell Core
+                that there is no mapping, and Core would keep that.
+        """
+        account_info = await self._load_account_context(session)
+        i_account = int(account_info["i_account"])
+
+        i_service_policy = await self._read_call_refusal_cache(
+            self._call_refusal_policy_cache,
+            self._call_refusal_policy_failed_at,
+            i_account,
+            self._portaswitch_settings.CALL_REFUSAL_POLICY_CACHE_TTL,
+            self._account_voice_service_policy,
+            f"the service policy of i_account={i_account}",
+        )
+        if i_service_policy is None:
+            return UserCallRefusalCausesResponse(items=[])
+
+        items = await self._read_call_refusal_cache(
+            self._call_refusal_causes_cache,
+            self._call_refusal_causes_failed_at,
+            i_service_policy,
+            self._portaswitch_settings.CALL_REFUSAL_CAUSES_CACHE_TTL,
+            self._service_policy_refusal_causes,
+            f"the response codes of i_service_policy={i_service_policy}",
+        )
+        return UserCallRefusalCausesResponse(items=list(items))
+
+    async def _account_voice_service_policy(self, i_account: int) -> Optional[int]:
+        """The Voice calls service policy in effect for the account, None when it has none."""
+        response = await self._admin_api.get_account_service_features(i_account)
+        return Serializer.voice_service_policy_id(response["account_info"])
+
+    async def _service_policy_refusal_causes(self, i_service_policy: int) -> List[CallRefusalCause]:
+        """The SIP response code -> cause list the service policy stands for."""
+        response = await self._admin_api.get_service_policy_info(i_service_policy)
+        return Serializer.get_call_refusal_causes(response["service_policy_info"])
+
+    @staticmethod
+    async def _read_call_refusal_cache(
+        cache: Dict[int, tuple],
+        failed_at: Dict[int, float],
+        key: int,
+        ttl: int,
+        read: Callable[[int], Awaitable],
+        what: str,
+    ):
+        """One of the two reads behind the causes of refusing a call, through its cache.
+
+        The answer is reused for `ttl` seconds; with a `ttl` of 0 no answer counts as
+        fresh and every request reads the switch. A failed read serves the last answer
+        for the key, however old, and is not tried again for
+        CALL_REFUSAL_CAUSES_RETRY_AFTER; with no earlier answer it raises, during that
+        period too, because "cannot tell" must not reach Core as "nothing is mapped".
+        That holds with a `ttl` of 0 as well: the last answer is still kept, only to be
+        served when a read fails.
+        """
+        cached = cache.get(key)
+        if ttl and cached and time.monotonic() - cached[0] < ttl:
+            return cached[1]
+
+        failed = failed_at.get(key)
+        if failed is not None and time.monotonic() - failed < CALL_REFUSAL_CAUSES_RETRY_AFTER:
+            if cached:
+                return cached[1]
+            raise external_api_issue_error()
+
+        try:
+            value = await asyncio.wait_for(read(key), CALL_REFUSAL_CAUSES_READ_TIMEOUT)
+        except Exception as e:
+            logging.warning(f"Cannot read {what}: {e!r}")
+            failed_at.pop(key, None)
+            failed_at[key] = time.monotonic()
+            while len(failed_at) > CALL_REFUSAL_CAUSES_CACHE_MAX:
+                failed_at.pop(next(iter(failed_at)))
+            if cached:
+                return cached[1]
+            raise external_api_issue_error()
+
+        failed_at.pop(key, None)
+        # Re-inserting keeps the dict in store order, so the first key is the stalest.
+        cache.pop(key, None)
+        cache[key] = (time.monotonic(), value)
+        while len(cache) > CALL_REFUSAL_CAUSES_CACHE_MAX:
+            cache.pop(next(iter(cache)))
+        return value
 
     async def _customer_crm_host(self, i_customer: int, field: str) -> Optional[str]:
         """The customer's own CRM address, or its main office's when it is a branch without one."""

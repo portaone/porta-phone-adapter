@@ -15,6 +15,7 @@ from bss.types import (UserInfo, EndUser, ContactInfo, CDRInfo,
                        CustomResponse, CustomRequest, UserVoicemailsResponse, UserVoicemailMessagePatch,
                        VoicemailMessageDetails,
                        CallQueue, UserCallQueuesResponse,
+                       UserCallRefusalCausesResponse,
                        UserEventGroup,
                        UserEventType,
                        eval_as_bool)
@@ -160,6 +161,7 @@ class BSSAdapter(SessionManagement, OTPHandler,
         VOICEMAIL_FORWARD=dict(default=True, option=Capabilities.voicemail_forward),
         SESSION_AUTO_TERMINATE=dict(default=True, option=Capabilities.session_auto_terminate),
         DIAL_COLLEAGUES_ON_EXTENSION=dict(default=False, option=Capabilities.dial_colleagues_on_extension),
+        CALL_REFUSAL_CAUSES=dict(default=True, option=Capabilities.call_refusal_causes),
     )
     # Capabilities that only mean anything alongside another one. Advertising
     # `voicemailSave` on a deployment whose voicemail screen is switched off would
@@ -316,6 +318,12 @@ class BSSAdapter(SessionManagement, OTPHandler,
     def set_all_call_queues_login(self, session: SessionInfo, user: UserInfo,
                                   logged_in: bool) -> UserCallQueuesResponse:
         """Log the user in to / out of every call queue they are assigned to."""
+        raise NotImplementedError("Override this method in your sub-class")
+
+    def retrieve_call_refusal_causes(self, session: SessionInfo,
+                                     user: UserInfo) -> UserCallRefusalCausesResponse:
+        """Obtain which SIP response code stands for which reason of refusing the
+        user's outgoing call."""
         raise NotImplementedError("Override this method in your sub-class")
 
     def create_user_event(

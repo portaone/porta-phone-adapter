@@ -187,6 +187,13 @@ means the documented template to copy does not honour either mechanism.
   them all and refuses past `EMAIL_LOOKUP_MAX_ROWS` rather than decide on a partial
   list. It then re-reads the match with `get_account_info`, because the list rows carry
   no `assigned_addons` and the add-on gate would refuse every account.
+- **Causes of refusing a call** (`callRefusalCauses`, `GET /user/call-refusal-causes`).
+  Two admin reads, each behind its own cache: `get_account_service_features` for the
+  account's Voice calls service policy (`get_account_info` itself keeps
+  `without_service_features` for the user info path - do not widen it), then
+  `get_service_policy_info` for `sip.response_code_overrides`. The explanation id -> cause
+  table is `CALL_REFUSAL_CAUSE_EXPLANATIONS` in `serializer.py`. With nothing cached a
+  failed read raises rather than answering an empty list, because Core keeps the answer.
 - **`serializer.py`** — every PortaBilling payload → wire model conversion. Field names
   and date formats live here, not in `adapter.py`.
 

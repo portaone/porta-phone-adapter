@@ -163,6 +163,12 @@ from bss.models import (
     UserCallQueuePatchNotFoundErrorResponse as UserCallQueuePatchNotFoundErrorResponse,
     UserCallQueuePatchInternalServerErrorResponse as UserCallQueuePatchInternalServerErrorResponse,
 
+    CallRefusalCause as CallRefusalCause,
+    UserCallRefusalCausesResponse as UserCallRefusalCausesResponse,
+    UserCallRefusalCausesUnauthorizedErrorResponse as UserCallRefusalCausesUnauthorizedErrorResponse,
+    UserCallRefusalCausesNotFoundErrorResponse as UserCallRefusalCausesNotFoundErrorResponse,
+    UserCallRefusalCausesInternalServerErrorResponse as UserCallRefusalCausesInternalServerErrorResponse,
+
     # registration status
     CreateUserEventRequest as CreateUserEventRequest,
     CreateUserEventUnauthorizedErrorResponse as CreateUserEventUnauthorizedErrorResponse,
