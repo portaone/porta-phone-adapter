@@ -345,7 +345,8 @@ Checked against the NetSapiens developer sandbox (v45). Things that are easy to 
   and NetSapiens puts the message into the recipient's mailbox. NetSapiens forwards only
   a saved message: an unheard one is saved first, so forwarding marks it heard. Core
   checks the recipient with `GET /user/contacts/{id}` (`retrieve_contact_by_user_id`); a
-  501 there refuses the forward. A Core that keeps its own copy instead asks for mp3,
+  501 there refuses the forward. NetSapiens answers 507 for a full mailbox and for an
+  unknown user alike, so the adapter looks the recipient up first (`_user_exists`). A Core that keeps its own copy instead asks for mp3,
   re-encoded with sox here (the image installs it).
 - **Contacts carry DIDs, history knows the mailbox.** DIDs are not on the users: one
   `/phonenumbers` read per request gives every user's DIDs, put on the user and on the
@@ -364,6 +365,31 @@ Checked against the NetSapiens developer sandbox (v45). Things that are easy to 
   `Accept: application/dialog-info+xml` with 489. Janus now sends the registered
   identity as From (RFC 3261 section 8.1.1.3) and Core sends Accept (RFC 6665 section
   3.1.3); with older ones `sipDialogs` / `sipMwi` do nothing on NetSapiens.
+
+- **API v1 is a translation, not a second adapter.** `netsapiens_v1.NetsapiensV1Backend`
+  answers the v2 requests of `_ns` (and of the v2-only API client calls, through
+  `_find_app_device` / `_domain_users` / `_cdr_rows`) with v1 data in v2 shapes, so a
+  fix of the logic serves both. Easy to break on v1: a voicemail is moved by
+  `audio update` with `new_type` and `index` = the file name with `.wav` (without it
+  NetSapiens answers 202 and does nothing); an agent logs in or out by `agent update`
+  with `device` = `device_aor` = `1001@domain` (with `sip:` NetSapiens creates a second,
+  device agent instead); v1 tokens are opaque, so v1 sessions use the adapter's own
+  access token, and a token with the adapter's `iss` that does not verify is refused
+  here, never sent to NetSapiens. That token carries the user's own NetSapiens token
+  (and the refresh token its refresh token), sealed with a key derived from
+  `SECRET_KEY_BASE`; `validate_session` hands it to `_ns` through `_user_tokens`, keyed by
+  user, because the adapter methods get only the user id. Every request of a signed-in
+  user goes with it only (`_as_user`), never with the admin credential, which serves only
+  requests without a signed-in user (SSO); a read of the whole domain (`_domain_call`) only
+  for Office Manager / Reseller / Super User scope, else the user's own view, which is
+  cached per user (`per_user`, also in `_call_queues_cache`) and never
+  served to another user. A scope refusal is 403, or 401 with "Invalid Scope [APP001]"
+  (42.x); a 401 without it refuses the token itself (`UserTokenRefused` ->
+  `access_token_expired`) - do not merge the two. A Basic User's token needs `user` on
+  `recording read` and `device=<user>@<domain>` without `sip:` on `agent read`. A v1
+  recording is found by call id alone: the backend serves it only for a call of the
+  user's own history. `cdr2 read` on 42.x answers no rows for a `start_date` without an `end_date` (the v45 sandbox does): always send both. Short domains and the `*` entry
+  (`domain_suffix` required) are for API v1 entries only; v2 entries match exactly.
 
 ## Documentation rules
 
