@@ -1,0 +1,20 @@
+{
+ "access_token": "<access_token>",
+ "apiversion": "Version: 42.2.4",
+ "client_id": "<client_id>",
+ "department": "",
+ "displayName": "Test User",
+ "domain": "acme.1234.service",
+ "expires": 1796042536,
+ "expires_in": 3600,
+ "login": "101@acme",
+ "refresh_token": "<refresh_token>",
+ "scope": "Office Manager",
+ "territory": "1234",
+ "token_type": "Bearer",
+ "uid": "101@acme.1234.service",
+ "user": "101",
+ "user_email": "user@example.com",
+ "user_scope": "Office Manager",
+ "username": "101@acme"
+}
