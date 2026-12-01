@@ -48,9 +48,20 @@ USER_CALLS_TTL = 600
 # a service token NetSapiens refuses is replaced at most this often: a burst of 401s does
 # not turn into a burst of sign-ins against the client's rate limit
 TOKEN_RENEW_MIN_INTERVAL = 10
+# a service account NetSapiens refused to sign in is not tried again for this long: its users
+# act with their own tokens meanwhile, and the client's rate limit is not spent on it
+SERVICE_SIGN_IN_RETRY = 60
 # subscriber account_status values of a user that may not sign in or refresh (best effort:
 # NetSapiens documents no list; 42.2.4 shows "standard", the v45 sandbox "pwd reset")
 BLOCKED_ACCOUNT_STATUS = ("lock", "disab", "suspend", "inactive", "deleted")
+
+# NetSapiens scopes whose own token reads the whole domain (its users, devices, call queues);
+# a Basic or Simple User reads only what is its own
+DOMAIN_SCOPES = ("office manager", "reseller", "super user")
+# a user's own call queue agent rows, kept this long: one read serves every queue of a poll
+OWN_AGENTS_TTL = 5
+# contact presence of a colleague without a registered device
+OFFLINE_PRESENCE = ("", "inactive", "offline", "unavailable")
 
 V2_FOLDER = {"new": "vmail/new", "save": "vmail/save", "trash": "trash"}
 # v1 entry_option -> v2 callqueue-agent-availability-type
@@ -83,11 +94,39 @@ def with_rate_limit_retry(send: Callable[[], requests.Response],
     return r
 
 
-class V1Response:
-    """The part of requests.Response the adapter reads, for data mapped from API v1"""
+class UserTokenRefused(Exception):
+    """NetSapiens refused a user's own token itself (expired, revoked), not just its scope"""
 
-    def __init__(self, status_code: int, data=None, headers: Optional[dict] = None):
+
+class Actor:
+    """A signed-in user acting with its own NetSapiens token"""
+
+    def __init__(self, user_id: str, token: str, scope: Optional[str] = ""):
+        self.user_id = user_id
+        self.token = token
+        self.scope = scope or ""
+
+    @property
+    def reads_domain(self) -> bool:
+        return self.scope.strip().lower() in DOMAIN_SCOPES
+
+    def is_user(self, user, domain) -> bool:
+        return f"{user}@{domain}".lower() == self.user_id.lower()
+
+
+def scope_refused(status: int, data=None) -> bool:
+    """Whether NetSapiens refused a request for the scope of its token: 403, or 401 with
+    "Invalid Scope" (42.x); a 401 without it refuses the token itself"""
+    return status == 403 or (status == 401 and "scope" in json.dumps(data).lower())
+
+
+class V1Response:
+    """The part of requests.Response the adapter reads, for data mapped from API v1.
+    `per_user`: the data is the user's own view, not the domain's (it may not read that)"""
+
+    def __init__(self, status_code: int, data=None, headers: Optional[dict] = None, per_user: bool = False):
         self.status_code = status_code
+        self.per_user = per_user
         self._data = data
         self.headers = headers or {}
         self.content = b"" if data is None else json.dumps(data).encode()
@@ -301,9 +340,14 @@ def _rows(data) -> list:
 
 # ---------------------------------------------------------------- the backend
 class NetsapiensV1Backend:
-    """One NetSapiens system reached through API v1 with an admin credential: the domain or
-    reseller API key, or a service account (OAuth password grant with the client's
-    client_id/client_secret and a user of Office Manager or Reseller scope)"""
+    """One NetSapiens system reached through API v1. A signed-in user's requests go with its
+    own token (the `actor`, from the password grant at sign-in) and only with it, so a user
+    of any domain of the client's reseller works and sees what NetSapiens lets it see: a
+    Basic or Simple User, which may not read its domain's users, devices and call queues,
+    gets its own view - colleagues from its contacts, only its own call queues. The entry's
+    admin credential - the domain or reseller API key, or a service account (OAuth password
+    grant with the client's client_id/client_secret and a user of Office Manager or Reseller
+    scope) - serves only requests without a signed-in user (sign-in with an SSO token)."""
 
     def __init__(self, client, session: Optional[requests.Session] = None,
                  sleep: Optional[Callable[[float], None]] = None):
@@ -315,6 +359,7 @@ class NetsapiensV1Backend:
         self._token_until = 0.0
         self._token_at = 0.0
         self._refresh_token: Optional[str] = None
+        self._sign_in_failed_at = 0.0
         self.territory: Optional[str] = None
         self._token_lock = threading.Lock()
         self._cache: Dict[tuple, Tuple[float, object]] = {}
@@ -362,6 +407,8 @@ class NetsapiensV1Backend:
                 return self._token
             if refused is not None and time.time() - self._token_at < TOKEN_RENEW_MIN_INTERVAL:
                 raise PermissionError("NetSapiens refused a service token got a moment ago")
+            if time.time() - self._sign_in_failed_at < SERVICE_SIGN_IN_RETRY:
+                raise PermissionError("NetSapiens refused the service account a moment ago")
             data = None
             if self._refresh_token:
                 r = self.token_request(dict(grant_type="refresh_token", client_id=self.client.client_id,
@@ -376,6 +423,7 @@ class NetsapiensV1Backend:
                 data = self.password_grant(self.client.service_username, self.client.service_password)
             if not data:
                 self._token = None
+                self._sign_in_failed_at = time.time()
                 raise PermissionError("NetSapiens refused the service account")
             self._token = data["access_token"]
             self._token_at = time.time()
@@ -385,35 +433,82 @@ class NetsapiensV1Backend:
             self._token_until = time.time() + max(_int(data.get("expires_in"), 3600) - 60, 30)
             return self._token
 
-    def call(self, fields: dict) -> Tuple[int, object, dict]:
-        """One API v1 request with the admin credential: (status, parsed JSON or None, headers)"""
-        form = dict(fields, format="json")
-        try:
-            token = self._admin_token()
-        except PermissionError as e:
-            logging.warning(str(e))
-            return 401, None, {}
+    @property
+    def has_admin(self) -> bool:
+        """Whether the entry has a credential of its own: an API key or a service account"""
+        c = self.client
+        return bool(c.api_key or (c.service_username and c.service_password and c.has_oauth_client))
 
-        def send(tok):
-            return with_rate_limit_retry(lambda: self._http.post(
-                self.base, data=form, headers={"Authorization": f"Bearer {tok}"},
-                timeout=NS_V1_TIMEOUT), self.sleep)
-
-        r = send(token)
-        if r.status_code == 401 and not self.client.api_key:
-            # the service token ended early (revoked, NetSapiens restarted): once more with a new one
-            try:
-                r = send(self._admin_token(refused=token))
-            except PermissionError as e:
-                logging.warning(str(e))
-                return 401, None, {}
+    def refresh_grant(self, refresh_token: str) -> Tuple[int, Optional[dict]]:
+        """A new token of a user by its refresh token: (HTTP status, token data or None)"""
+        r = self.token_request(dict(grant_type="refresh_token", client_id=self.client.client_id,
+                                    client_secret=self.client.client_secret, refresh_token=refresh_token))
         data = None
-        if r.content:
+        if r.status_code == 200:
             try:
                 data = r.json()
             except ValueError:
                 data = None
-        return r.status_code, data, dict(r.headers or {})
+        return r.status_code, data if isinstance(data, dict) and data.get("access_token") else None
+
+    def _send(self, form: dict, token: str) -> requests.Response:
+        return with_rate_limit_retry(lambda: self._http.post(
+            self.base, data=form, headers={"Authorization": f"Bearer {token}"},
+            timeout=NS_V1_TIMEOUT), self.sleep)
+
+    @staticmethod
+    def _parsed(r: requests.Response):
+        if not r.content:
+            return None
+        try:
+            return r.json()
+        except ValueError:
+            return None
+
+    def call(self, fields: dict, token: Optional[str] = None) -> Tuple[int, object, dict]:
+        """One API v1 request: (status, parsed JSON or None, headers). With `token`, a user's
+        own, as that user (UserTokenRefused when NetSapiens refuses the token itself); else
+        with the admin credential"""
+        form = dict(fields, format="json")
+        if token is not None:
+            r = self._send(form, token)
+            data = self._parsed(r)
+            if r.status_code == 401 and not scope_refused(r.status_code, data):
+                raise UserTokenRefused(f"NetSapiens refused the user's token: HTTP {r.status_code}")
+            return r.status_code, data, dict(r.headers or {})
+        try:
+            admin = self._admin_token()
+        except PermissionError as e:
+            logging.warning(str(e))
+            return 401, None, {}
+        r = self._send(form, admin)
+        if r.status_code == 401 and not self.client.api_key and not scope_refused(401, self._parsed(r)):
+            # the service token ended early (revoked, NetSapiens restarted): once more with a new one
+            try:
+                r = self._send(form, self._admin_token(refused=admin))
+            except PermissionError as e:
+                logging.warning(str(e))
+                return 401, None, {}
+        return r.status_code, self._parsed(r), dict(r.headers or {})
+
+    def _as_user(self, fields: dict, actor: Optional[Actor], user=None, domain=None) -> Tuple[int, object, dict]:
+        """A request for the signed-in user: with its own token only, NetSapiens decides what
+        its scope allows; with the admin credential only when there is no signed-in user"""
+        if actor is not None:
+            return self.call(fields, actor.token)
+        return self.call(fields)
+
+    @staticmethod
+    def reads_domain(domain: str, actor: Optional[Actor]) -> bool:
+        """Whether the whole domain is read for this user (its own token covers it, or there is
+        no signed-in user), rather than only the user's own view"""
+        return actor is None or actor.reads_domain
+
+    def _domain_call(self, domain: str, fields: dict, actor: Optional[Actor]) -> Tuple[int, object, dict]:
+        """A read of the whole domain, with the user's own token (the admin credential when
+        there is no signed-in user); a scope that does not cover the domain gets 401/403, and
+        the caller gives the user's own view"""
+        return self._as_user(fields, actor)
 
     def _cached(self, key: tuple, ttl: float, read: Callable[[], object]):
         now = time.monotonic()
@@ -444,52 +539,50 @@ class NetsapiensV1Backend:
             for key in [k for k in self._cache if k[:len(prefix)] == prefix]:
                 del self._cache[key]
 
+
+
     # ------------------------------------------------------------ v2 requests answered through v1
     def request(self, method: str, domain: str, path: str, json_body: Optional[dict] = None,
-                params: Optional[dict] = None) -> V1Response:
-        """The v2 request `method /ns-api/v2/domains/<domain><path>` answered through API v1"""
+                params: Optional[dict] = None, actor: Optional[Actor] = None) -> V1Response:
+        """The v2 request `method /ns-api/v2/domains/<domain><path>` answered through API v1,
+        for the signed-in user `actor` (None: with the admin credential only)"""
         path = path.split("?", 1)[0]
         parts = [unquote(p) for p in path.strip("/").split("/")]
         try:
-            return self._route(method.upper(), domain, parts, json_body or {}, params or {})
-        except requests.RequestException:
+            return self._route(method.upper(), domain, parts, json_body or {}, params or {}, actor)
+        except (requests.RequestException, UserTokenRefused):
             raise
         except Exception as e:  # a v1 answer of an unexpected shape
             logging.warning(f"NetSapiens API v1: could not answer {method} {path}: {e}")
             return V1Response(500)
 
-    def _route(self, method, domain, parts, body, params) -> V1Response:
+    def _route(self, method, domain, parts, body, params, actor) -> V1Response:
         if parts[:1] == ["users"] and len(parts) == 2 and method == "GET":
-            status, subscriber = self.subscriber(domain, parts[1])
-            if status != 200:
-                return V1Response(status)
-            if not subscriber:
-                return V1Response(404, {"code": 404, "message": "Resource not found."})
-            return V1Response(200, contact_v2(subscriber))
+            return self._user(domain, parts[1], actor)
         if parts[:1] == ["users"] and len(parts) >= 3:
             user, what, rest = parts[1], parts[2], parts[3:]
             if what == "devices" and method == "GET" and not rest:
                 return self._list(dict(object="device", action="read", owner_domain=domain, owner=user),
-                                  device_v2)
+                                  device_v2, lambda f: self._as_user(f, actor, user, domain))
             if what == "devices" and method == "POST" and not rest:
-                return self._create_device(domain, user, body)
+                return self._create_device(domain, user, body, actor)
             if what == "contacts" and method == "GET":
-                return self._contacts(domain)
+                return self._contacts(domain, actor)
             if what == "cdrs" and method == "GET":
-                return self._cdrs(domain, user, params)
+                return self._cdrs(domain, user, params, actor)
             if what == "recordings" and method == "GET" and len(rest) == 1:
-                return self._recording(domain, user, rest[0])
+                return self._recording(domain, user, rest[0], actor)
             if what == "voicemails":
-                return self._voicemail(method, domain, user, rest, body)
+                return self._voicemail(method, domain, user, rest, body, actor)
         if parts == ["devices"] and method == "GET":
-            return self._cached_response(("devices", domain), DOMAIN_CACHE_TTL, lambda: self._list(
-                dict(object="device", action="read", domain=domain), device_state_v2))
+            return self._domain_devices(domain, actor)
         if parts == ["phonenumbers"] and method == "GET":
+            # any user of the domain may read its DID table, so one read serves them all
             return self._cached_response(("phonenumbers", domain), DOMAIN_CACHE_TTL, lambda: self._list(
                 {"object": "phonenumber", "action": "read", "dialplan": "DID Table", "dest_domain": domain},
-                phonenumber_v2))
+                phonenumber_v2, lambda f: self._as_user(f, actor)))
         if parts[:1] == ["callqueues"]:
-            return self._callqueues(method, domain, parts[1:])
+            return self._callqueues(method, domain, parts[1:], actor)
         return V1Response(404, {"code": 404, "message": "No Route Found"})
 
     def _cached_response(self, key, ttl, read: Callable[[], V1Response]) -> V1Response:
@@ -499,25 +592,103 @@ class NetsapiensV1Backend:
             self.forget(*key)
         return response
 
-    def _list(self, fields: dict, mapper) -> V1Response:
-        status, data, headers = self.call(fields)
+    def _domain_or_own(self, key: tuple, domain: str, actor: Optional[Actor],
+                       read_domain: Callable[[], V1Response], read_own: Callable[[], V1Response]) -> V1Response:
+        """Data of the whole domain when the user's token or the admin credential reads it,
+        kept for every user of the domain; else, or when that read is refused, the user's own
+        view, kept for that user only"""
+        if self.reads_domain(domain, actor):
+            response = self._cached_response(key, DOMAIN_CACHE_TTL, read_domain)
+            if actor is None or response.status_code not in (401, 403):
+                return response
+        return self._cached_response(key + (actor.user_id.lower(),), DOMAIN_CACHE_TTL, read_own)
+
+    def _list(self, fields: dict, mapper, send: Optional[Callable[[dict], Tuple[int, object, dict]]] = None,
+              per_user: bool = False) -> V1Response:
+        status, data, headers = (send or self.call)(fields)
         if status != 200:
             return V1Response(status, data if isinstance(data, (dict, list)) else None, headers)
         rows = [mapper(x) for x in _rows(data) if isinstance(x, dict)]
-        return V1Response(200, [x for x in rows if x is not None], headers)
+        return V1Response(200, [x for x in rows if x is not None], headers, per_user=per_user)
 
-    def _contacts(self, domain) -> V1Response:
-        def read():
-            status, data, headers = self.call(dict(object="subscriber", action="read", domain=domain))
+    def _user(self, domain, user, actor) -> V1Response:
+        """A user of the domain: the signed-in one itself, or a colleague (only from the
+        user's contacts when it may not read other users)"""
+        status, subscriber = self.subscriber(domain, user, actor)
+        if status in (401, 403) and actor is not None and not actor.is_user(user, domain):
+            contacts = self._contacts(domain, actor)
+            if contacts.status_code != 200:
+                return V1Response(contacts.status_code)
+            found = [c for c in contacts.json() if str(c.get("user")) == str(user)]
+            if not found:
+                return V1Response(404, {"code": 404, "message": "Resource not found."})
+            return V1Response(200, found[0])
+        if status != 200:
+            return V1Response(status)
+        if not subscriber:
+            return V1Response(404, {"code": 404, "message": "Resource not found."})
+        return V1Response(200, contact_v2(subscriber))
+
+    def subscriber(self, domain, user, actor: Optional[Actor] = None) -> Tuple[int, Optional[dict]]:
+        """(HTTP status, the user's subscriber row or None when NetSapiens has no such user):
+        the signed-in user reads itself, a colleague is a read of the domain"""
+        fields = dict(object="subscriber", action="read", domain=domain, user=user)
+        if actor is not None and actor.is_user(user, domain):
+            status, data, _ = self._as_user(fields, actor, user, domain)
+        else:
+            status, data, _ = self._domain_call(domain, fields, actor)
+        if status != 200:
+            return status, None
+        rows = [r for r in _rows(data) if isinstance(r, dict) and str(r.get("user")) == str(user)]
+        return 200, rows[0] if rows else None
+
+    def _contacts(self, domain, actor) -> V1Response:
+        def read_domain():
+            status, data, headers = self._domain_call(domain, dict(object="subscriber", action="read",
+                                                                   domain=domain), actor)
             if status != 200:
                 return V1Response(status, None, headers)
             # the users of the domain, without its system users (call queues, auto attendants...)
             users = [contact_v2(s) for s in _rows(data)
                      if isinstance(s, dict) and not str(s.get("srv_code") or "").startswith("system-")]
             return V1Response(200, users, headers)
-        return self._cached_response(("contacts", domain), DOMAIN_CACHE_TTL, read)
 
-    def _cdrs(self, domain, user, params) -> V1Response:
+        def read_own():
+            # what NetSapiens' own apps show any user: its contacts with the domain's users,
+            # who are the rows with a user of the domain (its personal contacts have none)
+            status, data, headers = self.call(dict(object="contact", action="read", domain=domain,
+                                                   user=actor.user_id.split("@", 1)[0], includeDomain="yes"),
+                                              actor.token)
+            if status != 200:
+                return V1Response(status, None, headers)
+            users = [contact_v2(dict(c, domain=domain)) for c in _rows(data)
+                     if isinstance(c, dict) and c.get("user")
+                     and str(c.get("domain") or "").lower() == domain.lower()]
+            return V1Response(200, users, headers, per_user=True)
+
+        return self._domain_or_own(("contacts", domain), domain, actor, read_domain, read_own)
+
+    def _domain_devices(self, domain, actor) -> V1Response:
+        """The domain's devices, for the registration state of the contacts; for a user that
+        may not read them, one row per colleague from the presence of its contacts"""
+        def read_domain():
+            return self._list(dict(object="device", action="read", domain=domain), device_state_v2,
+                              lambda f: self._domain_call(domain, f, actor))
+
+        def read_own():
+            contacts = self._contacts(domain, actor)
+            if contacts.status_code != 200:
+                return contacts
+            rows = [{"user": c["user"], "domain": domain,
+                     "device-sip-registration-state":
+                         "unregistered" if str(c.get("user-presence-status") or "").lower() in OFFLINE_PRESENCE
+                         else "registered"}
+                    for c in contacts.json()]
+            return V1Response(200, rows, per_user=True)
+
+        return self._domain_or_own(("devices", domain), domain, actor, read_domain, read_own)
+
+    def _cdrs(self, domain, user, params, actor) -> V1Response:
         fields = dict(object="cdr2", action="read", domain=domain, user=user, limit="100")
         start = params.get("datetime-start")
         end = params.get("datetime-end")
@@ -526,7 +697,7 @@ class NetsapiensV1Backend:
         fields["start_date"] = _v1_date(start) if start else "2000-01-01 00:00:00"
         fields["end_date"] = _v1_date(end) if end else (
             datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d 23:59:59")
-        response = self._list(fields, cdr_v2)
+        response = self._list(fields, cdr_v2, lambda f: self._as_user(f, actor, user, domain))
         if response.status_code == 200:
             self._remember_calls(domain, user, response.json())
         return response
@@ -536,21 +707,22 @@ class NetsapiensV1Backend:
         known = self.cached(("calls", domain, user)) or set()
         self._store(("calls", domain, user), USER_CALLS_TTL, known | ids)
 
-    def _user_has_call(self, domain, user, call_id) -> bool:
+    def _user_has_call(self, domain, user, call_id, actor=None) -> bool:
         """Whether the call is one of the user's: v1 finds a recording by its call id alone,
         while v2 reads it under the user, so the user's own calls are the check"""
         if call_id in (self.cached(("calls", domain, user)) or set()):
             return True
-        self._cdrs(domain, user, {})
+        self._cdrs(domain, user, {}, actor)
         return call_id in (self.cached(("calls", domain, user)) or set())
 
-    def _recording(self, domain, user, call_id) -> V1Response:
-        if not self._user_has_call(domain, user, call_id):
+    def _recording(self, domain, user, call_id, actor=None) -> V1Response:
+        if not self._user_has_call(domain, user, call_id, actor):
             return V1Response(404, {"code": 404, "message": "Recording not found"})
 
         def read():
-            status, data, headers = self.call(dict(object="recording", action="read",
-                                                   orig_callid=call_id, domain=domain))
+            # with the user named: a Basic User's token is refused a recording read without it
+            status, data, headers = self._as_user(dict(object="recording", action="read", orig_callid=call_id,
+                                                       domain=domain, user=user), actor, user, domain)
             rows = [r for r in _rows(data) if isinstance(r, dict)] if status == 200 else []
             if not rows:
                 return V1Response(404 if status in (200, 404) else status,
@@ -570,89 +742,130 @@ class NetsapiensV1Backend:
         """Whether the recording lookup of the call is cached (found or not)"""
         return self.cached(("recording", domain, user, call_id)) is not None
 
-    def subscriber(self, domain, user) -> Tuple[int, Optional[dict]]:
-        """(HTTP status, the user's subscriber row or None when NetSapiens has no such user)"""
-        status, data, _ = self.call(dict(object="subscriber", action="read", domain=domain, user=user))
-        if status != 200:
-            return status, None
-        rows = [r for r in _rows(data) if isinstance(r, dict) and str(r.get("user")) == str(user)]
-        return 200, rows[0] if rows else None
+    def _voicemail(self, method, domain, user, rest, body, actor=None) -> V1Response:
+        def send(fields):
+            return self._as_user(fields, actor, user, domain)
 
-    def _voicemail(self, method, domain, user, rest, body) -> V1Response:
         if method == "GET" and len(rest) == 1 and rest[0] in V2_FOLDER:
-            status, data, headers = self.call(dict(object="audio", action="read", owner_domain=domain,
-                                                   owner=user, type=V2_FOLDER[rest[0]]))
+            status, data, headers = send(dict(object="audio", action="read", owner_domain=domain,
+                                              owner=user, type=V2_FOLDER[rest[0]]))
             if status != 200:
                 return V1Response(status, None, headers)
             return V1Response(200, [voicemail_v2(m) for m in _rows(data) if isinstance(m, dict)], headers)
         if method == "PATCH" and len(rest) == 3 and rest[0] in V2_FOLDER and rest[2] == "save":
-            status, data, headers = self.call(dict(object="audio", action="update", owner_domain=domain,
-                                                   owner=user, type=V2_FOLDER[rest[0]], index=rest[1],
-                                                   new_type="vmail/save"))
+            status, data, headers = send(dict(object="audio", action="update", owner_domain=domain,
+                                              owner=user, type=V2_FOLDER[rest[0]], index=rest[1],
+                                              new_type="vmail/save"))
             return V1Response(status, data, headers)
         if method == "PATCH" and len(rest) == 3 and rest[0] in V2_FOLDER and rest[2] == "forward":
-            status, data, headers = self.call(dict(object="audio", action="update", owner_domain=domain,
-                                                   owner=user, type=V2_FOLDER[rest[0]], index=rest[1],
-                                                   forward=body.get("voicemail-forward-new-destination", "")))
+            status, data, headers = send(dict(object="audio", action="update", owner_domain=domain,
+                                              owner=user, type=V2_FOLDER[rest[0]], index=rest[1],
+                                              forward=body.get("voicemail-forward-new-destination", "")))
             return V1Response(status, data, headers)
         if method == "DELETE" and len(rest) == 2 and rest[0] in V2_FOLDER:
-            status, data, headers = self.call(dict(object="audio", action="delete", owner_domain=domain,
-                                                   owner=user, type=V2_FOLDER[rest[0]], index=rest[1]))
+            status, data, headers = send(dict(object="audio", action="delete", owner_domain=domain,
+                                              owner=user, type=V2_FOLDER[rest[0]], index=rest[1]))
             return V1Response(status, data, headers)
         return V1Response(404, {"code": 404, "message": "No Route Found"})
 
-    def _callqueues(self, method, domain, rest) -> V1Response:
+    def _own_agent_rows(self, domain, actor) -> Tuple[int, list]:
+        """The call queue agent rows of the user itself (agent = user@domain): what a user
+        that may not read the domain's queues sees; its device agents are not among them"""
+        def read():
+            status, data, _ = self.call(dict(object="agent", action="read", domain=domain,
+                                             device=actor.user_id), actor.token)
+            return status, [a for a in _rows(data) if isinstance(a, dict)] if status == 200 else []
+
+        key = ("own-agents", domain, actor.user_id.lower())
+        status, rows = self._cached(key, OWN_AGENTS_TTL, read)
+        if status != 200:
+            self.forget(*key)
+        return status, rows
+
+    def _callqueues(self, method, domain, rest, actor) -> V1Response:
         if method == "GET" and not rest:
-            status, data, headers = self.call(dict(object="callqueue", action="read", domain=domain))
+            if self.reads_domain(domain, actor):
+                response = self._list(dict(object="callqueue", action="read", domain=domain), callqueue_v2,
+                                      lambda f: self._domain_call(domain, f, actor))
+                if actor is None or response.status_code not in (401, 403):
+                    return response
+            status, rows = self._own_agent_rows(domain, actor)
             if status != 200:
-                return V1Response(status, None, headers)
-            return V1Response(200, [callqueue_v2(q) for q in _rows(data) if isinstance(q, dict)], headers)
+                return V1Response(status)
+            names = sorted({str(a.get("huntgroup_name") or "") for a in rows} - {""})
+            return V1Response(200, [{"callqueue": n, "description": ""} for n in names], per_user=True)
         if method == "GET" and len(rest) == 2 and rest[1] == "agents":
-            return self._list(dict(object="agent", action="read", domain=domain, queue_name=rest[0]), agent_v2)
+            if self.reads_domain(domain, actor):
+                response = self._list(dict(object="agent", action="read", domain=domain, queue_name=rest[0]),
+                                      agent_v2, lambda f: self._domain_call(domain, f, actor))
+                if actor is None or response.status_code not in (401, 403):
+                    return response
+            status, rows = self._own_agent_rows(domain, actor)
+            if status != 200:
+                return V1Response(status)
+            return V1Response(200, [agent_v2(a) for a in rows if str(a.get("huntgroup_name")) == rest[0]],
+                              per_user=True)
         if method == "PATCH" and len(rest) == 4 and rest[1] == "agents" and rest[3] in ("login", "logout"):
-            return self._agent_login(domain, rest[0], rest[2], rest[3] == "login")
+            return self._agent_login(domain, rest[0], rest[2], rest[3] == "login", actor)
         return V1Response(404, {"code": 404, "message": "No Route Found"})
 
-    def _agent_login(self, domain, queue, agent_id, logged_in) -> V1Response:
+    def _queues_of_agent(self, domain, agent, actor) -> Tuple[int, List[str]]:
+        """The queues an agent is in: from the domain's queues, or, for a user that may not
+        read them, from its own agent rows"""
+        if self.reads_domain(domain, actor):
+            status, data, _ = self._domain_call(domain, dict(object="callqueue", action="read", domain=domain), actor)
+            if status == 200:
+                queues = []
+                for q in _rows(data):
+                    name = str(q.get("queue_name") or "") if isinstance(q, dict) else ""
+                    if not name:
+                        continue
+                    s, agents, _ = self._domain_call(domain, dict(object="agent", action="read", domain=domain,
+                                                                  queue_name=name), actor)
+                    if s == 200 and any(str(a.get("device_aor") or "").lower() == agent.lower()
+                                        for a in _rows(agents) if isinstance(a, dict)):
+                        queues.append(name)
+                return 200, queues
+            if actor is None or status not in (401, 403):
+                return status, []
+        status, rows = self._own_agent_rows(domain, actor)
+        return status, sorted({str(a.get("huntgroup_name")) for a in rows
+                               if str(a.get("device_aor") or "").lower() == agent.lower()})
+
+    def _agent_login(self, domain, queue, agent_id, logged_in, actor=None) -> V1Response:
         """Make an agent available ("immediate") or unavailable ("manual") in a queue, or in
-        all of its queues; v1 has no "all", so the queues it is an agent of are found first"""
+        all of its queues; v1 has no "all", so the queues it is an agent of are found first.
+        A user changes its own agent rows with its own token"""
         agent = agent_id[4:] if agent_id.lower().startswith("sip:") else agent_id
         if queue == "all":
-            status, data, headers = self.call(dict(object="callqueue", action="read", domain=domain))
+            status, queues = self._queues_of_agent(domain, agent, actor)
             if status != 200:
-                return V1Response(status, None, headers)
-            queues = []
-            for q in _rows(data):
-                name = str(q.get("queue_name") or "") if isinstance(q, dict) else ""
-                if not name:
-                    continue
-                s, agents, _ = self.call(dict(object="agent", action="read", domain=domain, queue_name=name))
-                if s == 200 and any(str(a.get("device_aor") or "").lower() == agent.lower()
-                                    for a in _rows(agents) if isinstance(a, dict)):
-                    queues.append(name)
+                return V1Response(status)
             if not queues:
                 return V1Response(404, {"code": 404, "message": "Agent not found"})
         else:
             queues = [queue]
         last = V1Response(202, {"code": 202, "message": "Accepted"})
         for name in queues:
-            status, data, headers = self.call(dict(
+            status, data, headers = self._as_user(dict(
                 object="agent", action="update", domain=domain, queue=name, device=agent, device_aor=agent,
                 entry_option="immediate" if logged_in else "manual",
-                entry_action="make_im" if logged_in else "make_ma"))
+                entry_action="make_im" if logged_in else "make_ma"), actor)
             if status >= 400:
                 return V1Response(status, data if isinstance(data, (dict, list)) else None, headers)
             last = V1Response(202, {"code": 202, "message": "Accepted"}, headers)
+        if actor is not None:
+            self.forget("own-agents", domain, actor.user_id.lower())
         return last
 
-    def _create_device(self, domain, user, body) -> V1Response:
+    def _create_device(self, domain, user, body, actor=None) -> V1Response:
         device = str(body.get("device") or "")
         password = body.get("device-sip-registration-password") or ""
         if not device:
             return V1Response(400, {"code": 400, "message": "device is missing"})
-        status, data, headers = self.call(dict(object="device", action="create", uid=f"{user}@{domain}",
-                                               device=f"sip:{device}@{domain}", aor=f"sip:{device}@{domain}",
-                                               authentication_key=password))
+        status, data, headers = self._as_user(dict(object="device", action="create", uid=f"{user}@{domain}",
+                                                   device=f"sip:{device}@{domain}", aor=f"sip:{device}@{domain}",
+                                                   authentication_key=password), actor, user, domain)
         self.forget("devices", domain)
         return V1Response(status, data if isinstance(data, (dict, list)) else None, headers)
 
