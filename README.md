@@ -244,7 +244,7 @@ with that domain's API key. Users are `<extension>@<domain>`.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `NETSAPIENS_CLIENTS` | yes¹ | — | JSON list, one entry per domain: `domain`, `api_server` (e.g. `https://ns-api.com`), `api_key`, `device_filter`, `default_sip_outbound_proxy`, `default_sip_port`; `client_id` / `client_secret` only for the password sign-in; `api_version` (`v2`, default, or `v1`); `service_username` / `service_password` (API v1 without an API key); `create_device` (`false`); `domain_suffix` (API v1 entry `*` only). An API v1 entry with `domain` `*` serves every domain ending with its `domain_suffix` |
+| `NETSAPIENS_CLIENTS` | yes¹ | — | JSON list, one entry per domain: `domain`, `api_server` (e.g. `https://ns-api.com`), `api_key`, `device_filter`, `default_sip_outbound_proxy`, `default_sip_port`; `client_id` / `client_secret` only for the password sign-in; `api_version` (`v2`, default, or `v1`); `service_username` / `service_password` (API v1, optional); `create_device` (`false`); `domain_suffix` (API v1 entry `*` only). An API v1 entry with `domain` `*` serves every domain ending with its `domain_suffix` |
 | `NETSAPIENS_CLIENTS_FIRESTORE` | yes¹ | — | Firestore collection holding the same entries, instead of `NETSAPIENS_CLIENTS` |
 | `SECRET_KEY_BASE` | yes | — | Signs the refresh tokens of the sessions. Without it a session ends when its NetSapiens token expires (4 hours), and changing it signs everyone out at their next refresh |
 | `SESSIONS_REFRESH_EXPIRATION` | no | `8760` | Hours a refresh token stays valid; each refresh issues a new one |
@@ -286,21 +286,36 @@ exists. Signing out forgets the token in the adapter; NetSapiens ends it at its 
 fields `object` / `action`) and maps the answers to what it reads from API v2, so every
 feature works the same way (`bss/adapters/netsapiens_v1.py`). The differences:
 
-- *Credential.* The entry's `api_key`, or, where the provider gives none, a service
-  account: `client_id` / `client_secret` and `service_username` / `service_password` of a
-  user of Office Manager scope (one domain) or Reseller scope (with `domain` `*` and
-  `domain_suffix`, e.g. `.1234.service`, the reseller's domains). The adapter signs that
-  user in with the OAuth password grant (`/ns-api/oauth2/token/`), refreshes the token
-  before it ends, and signs in again when NetSapiens drops it, at most once per 10 s so a
-  burst of refusals is not a burst of sign-ins. The OAuth client can sign in users of
-  other domains too: only users of the entry's domains are accepted, and of the service
-  account's reseller (`territory`) when it is known.
-- *Sessions.* API v1 has no token that acts for a user without its password, so the
-  access token Core gets is signed by the adapter (`SECRET_KEY_BASE`, required), valid for
-  `NETSAPIENS_ACCESS_TOKEN_TTL`; NetSapiens is reached with the service credential. The
-  password sign-in still checks the password at NetSapiens, and a refresh first checks
-  that NetSapiens still has the user (and that its `account_status` is not a locked or
-  disabled one). Users of some systems sign in with a short domain (`101@ACME01`)
+- *Credential.* A user signed in with its password acts with its own NetSapiens token
+  (the OAuth password grant, `/ns-api/oauth2/token/`, with `client_id` / `client_secret`),
+  so users of every domain of the client's reseller work with no other credential, and
+  every request of a signed-in user goes with that token only: the user sees what
+  NetSapiens lets its scope see. A user of Office Manager scope reads its whole domain. A
+  Basic or Simple User may read only what is its own (its devices, calls, recordings,
+  voicemail, its call queue agent rows) and its domain's DIDs, and gets its own view: its
+  colleagues from its contacts (`contact read` with `includeDomain`), their registration
+  state from the contacts' presence, and only its own call queue rows (as an agent
+  itself, not through a device; the queue's name is its id, the totals count its own
+  row). The entry's admin credential - the `api_key`, or a service account
+  (`service_username` / `service_password` of a user of Office Manager scope, one domain,
+  or Reseller scope, with `domain` `*` and `domain_suffix`, e.g. `.1234.service`, the
+  reseller's domains) - acts only for a user signed in with a token (SSO), which has no
+  NetSapiens token of its own. The adapter signs the service account in with the password grant, refreshes
+  its token before it ends, and signs in again when NetSapiens drops it, at most once per
+  10 s so a burst of refusals is not a burst of sign-ins. The OAuth client can sign in
+  users of other domains too: only users of the entry's domains are accepted, and of the
+  service account's reseller (`territory`) when it is known.
+- *Sessions.* API v1 tokens are opaque, so the access token Core gets is signed by the
+  adapter (`SECRET_KEY_BASE`, required), valid for `NETSAPIENS_ACCESS_TOKEN_TTL` and at
+  most until a minute before the user's NetSapiens token ends. It carries that token, and
+  the refresh token carries the NetSapiens refresh token, both encrypted with a key derived
+  from `SECRET_KEY_BASE`: the adapter keeps no session state, a restart or another replica
+  goes on with them. A refresh gets a new NetSapiens token with the refresh grant (a
+  refused one ends the session) and checks that the user's `account_status` is not a
+  locked or disabled one; a session without a NetSapiens token (SSO, or from an adapter
+  before this) is confirmed with the service account. When NetSapiens refuses the user's
+  token before its end, the request answers `401 access_token_expired`, so Core refreshes
+  the session. Users of some systems sign in with a short domain (`101@ACME01`)
   while NetSapiens knows them by the full one (`ACME01.1234.service`): the adapter
   keeps the full one, from the token or from the one entry whose domain the short one
   starts. With an entry `*`, a password sign-in with a short domain is checked by
@@ -310,14 +325,15 @@ feature works the same way (`bss/adapters/netsapiens_v1.py`). The differences:
 - *Rate limits.* NetSapiens limits requests per OAuth client (90 per minute, 2700 per hour
   on one system). A 429 is retried twice after the wait NetSapiens asks for (5 s at most);
   on API v2 for the requests made with the API key. On v1 the domain's users, devices and
-  DIDs are read once per 30 s for all its users. v1 finds a recording only by its call id,
+  DIDs are read once per 30 s for all its users (a Basic or Simple User's own view once per
+  30 s for that user). v1 finds a recording only by its call id,
   one request per call, and only for a call of the user's own history: a history page
   looks up 10 calls it does not know yet, the others show their recording on a later
   read; a lookup is kept for two minutes (30 s when none).
 
-**API key.** One per domain. Office Manager scope limited to the domain is enough, with
-the models `device, subscriber, contact, cdr, cdr2, voicemail, audio, recording,
-phonenumber, oauth`. Write access is used only for voicemail (mark heard, delete). Limit
+**API key.** One per domain (API v2; on API v1 optional, see above). Office Manager scope
+limited to the domain is enough, with the models `device, subscriber, contact, cdr, cdr2,
+voicemail, audio, recording, phonenumber, oauth`. Write access is used only for voicemail (mark heard, delete). Limit
 the key to the adapter's addresses.
 
 **Device.** The app registers as the user's device whose name ends with `device_filter`.
