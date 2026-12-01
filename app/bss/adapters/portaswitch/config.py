@@ -24,6 +24,12 @@ CALL_HISTORY_MAX_WINDOW_HOURS = 100 * 365 * 24
 #: Seconds a sign-in reuses the device-limit custom fields read for an account or a
 #: customer (WT-2005).
 DEFAULT_DEVICE_LIMITS_CACHE_TTL = 60
+#: Seconds to reuse which Voice calls service policy an account has, for the causes of
+#: refusing its calls. Core asks once per signed-in user and keeps the answer itself.
+DEFAULT_CALL_REFUSAL_POLICY_CACHE_TTL = 300
+#: Seconds to reuse the SIP response code -> cause list of a service policy. One policy
+#: serves every account it is assigned to.
+DEFAULT_CALL_REFUSAL_CAUSES_CACHE_TTL = 300
 
 
 def parse_string_list(value: Union[List, str, int, None]) -> List[str]:
@@ -146,6 +152,12 @@ class PortaSwitchSettings(BaseSettings):
     # reads nothing: the deployment names the field only where the CRM integration is on,
     # so an installation without it pays no extra request to the switch.
     CRM_HOST_CUSTOM_FIELD: str = ""
+    # Seconds to reuse the two reads behind the causes of refusing an outgoing call
+    # (GET /user/call-refusal-causes): which Voice calls service policy an account has,
+    # and which SIP response code of a policy stands for which cause. A change made in
+    # PortaBilling reaches Core within this time. 0 reads the switch on every request.
+    CALL_REFUSAL_POLICY_CACHE_TTL: int = DEFAULT_CALL_REFUSAL_POLICY_CACHE_TTL
+    CALL_REFUSAL_CAUSES_CACHE_TTL: int = DEFAULT_CALL_REFUSAL_CAUSES_CACHE_TTL
 
     @field_validator("API_TIMEOUT", mode='before')
     @classmethod
@@ -254,6 +266,19 @@ class PortaSwitchSettings(BaseSettings):
         iv = int(v)
         if iv < 0:
             raise ValueError("the device limits cache TTL cannot be negative")
+        return iv
+
+    @field_validator("CALL_REFUSAL_POLICY_CACHE_TTL", "CALL_REFUSAL_CAUSES_CACHE_TTL", mode='before')
+    @classmethod
+    def decode_call_refusal_cache_ttl(cls, v: Union[str, int, None], info) -> int:
+        # Blank means the default; 0 is meaningful (no caching), and like the device
+        # limits cache TTL, anything that is not a non-negative whole number fails
+        # start-up.
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return cls.model_fields[info.field_name].default
+        iv = int(v)
+        if iv < 0:
+            raise ValueError("a call refusal causes cache TTL cannot be negative")
         return iv
 
     @field_validator("MAX_CONNECTIONS", mode='before')

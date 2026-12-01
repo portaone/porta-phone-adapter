@@ -454,6 +454,42 @@ class AdminAPI(MediaResponseMixin, AsyncHTTPAPIConnectorWithLogin):
             params={"i_customer": i_customer},
         )
 
+    async def get_account_service_features(self, i_account: int) -> dict:
+        """Returns the account_info of the given account with its service features.
+
+        A read of its own, apart from get_account_info: that one asks PortaSwitch to
+        leave the service features out, because the callers on the user info path do
+        not need them.
+
+        Parameters:
+            i_account (int): The internal PortaSwitch account identifier.
+
+        Returns:
+            dict: The API method execution result that contains an account_info whose
+                service_features is a list of {name, effective_flag_value, attributes}.
+        """
+        return await self._send_request(
+            module="Account",
+            method="get_account_info",
+            params={"i_account": i_account},
+        )
+
+    async def get_service_policy_info(self, i_service_policy: int) -> dict:
+        """Returns the service policy with its attributes.
+
+        Parameters:
+            i_service_policy (int): The identifier of the service policy.
+
+        Returns:
+            dict: The API method execution result that contains a service_policy_info
+                whose attributes is a list of {group_name, name, values}.
+        """
+        return await self._send_request(
+            module="ServicePolicy",
+            method="get_service_policy_info",
+            params={"i_service_policy": i_service_policy},
+        )
+
     async def get_env_info(self) -> dict:
         """Returns PortaSwitch environment info.
         Returns:
