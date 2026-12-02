@@ -138,6 +138,12 @@ from bss.types import (
     UserCallQueuePatchNotFoundErrorResponse,
     UserCallQueuePatchInternalServerErrorResponse,
 
+    # causes of refusing an outgoing call
+    UserCallRefusalCausesResponse,
+    UserCallRefusalCausesUnauthorizedErrorResponse,
+    UserCallRefusalCausesNotFoundErrorResponse,
+    UserCallRefusalCausesInternalServerErrorResponse,
+
     eval_as_bool,
 
     # registration status
@@ -1542,6 +1548,47 @@ async def custom_method_private(
         tenant_id=x_webtrit_tenant_id,
         lang=accept_language,
     )
+
+
+@router.get(
+    '/user/call-refusal-causes',
+    response_model=UserCallRefusalCausesResponse,
+    responses={
+        '401': {'model': UserCallRefusalCausesUnauthorizedErrorResponse},
+        '404': {'model': UserCallRefusalCausesNotFoundErrorResponse},
+        '500': {'model': UserCallRefusalCausesInternalServerErrorResponse},
+    },
+    tags=['user'],
+)
+async def get_user_call_refusal_causes(
+        auth_data: HTTPAuthorizationCredentials = Depends(security),
+        x_webtrit_tenant_id: Optional[str] = Header(None, alias=TENANT_ID_HTTP_HEADER),
+) -> Union[
+    UserCallRefusalCausesResponse,
+    UserCallRefusalCausesUnauthorizedErrorResponse,
+    UserCallRefusalCausesNotFoundErrorResponse,
+    UserCallRefusalCausesInternalServerErrorResponse,
+]:
+    """
+    Return which SIP response code stands for which reason of refusing the user's
+    outgoing call.
+
+    An empty list is a valid answer: every refusal of this user's calls is answered
+    with the same code, so the code tells nothing about the reason. When the mapping
+    cannot be read and no earlier answer is known, the request fails instead, so that
+    "no mapping" is never reported by mistake.
+    """
+    global bss, bss_capabilities
+
+    access_token = auth_data.credentials
+    session = await call_bss(bss.validate_session, access_token)
+
+    is_method_allowed(Capabilities.call_refusal_causes)
+
+    return await call_bss(bss.retrieve_call_refusal_causes, session, ExtendedUserInfo(
+        user_id=safely_extract_scalar_value(session.user_id),
+        tenant_id=bss.default_id_if_none(x_webtrit_tenant_id)
+    ))
 
 
 @router.post(

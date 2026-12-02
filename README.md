@@ -122,6 +122,7 @@ Other switches:
 | `CAPABILITIES_CONVERSATION_MUTE` | `true` | Muting one chat or SMS conversation. Stored and enforced by Core — advertising only (WT-1880) |
 | `CAPABILITIES_CALL_CENTER` | `false` | The "My Queues" screen (`/user/queues`, WT-1881) |
 | `CAPABILITIES_DIAL_COLLEAGUES_ON_EXTENSION` | `false` | Core calls a colleague dialled on a DID (their main or an additional number) on the extension instead; on by default for NetSapiens, whose dial plan routes a call to a DID like an external one and drops the video of a call that starts with it |
+| `CAPABILITIES_CALL_REFUSAL_CAUSES` | `true` | Which SIP response code stands for which reason of refusing an outgoing call (`GET /user/call-refusal-causes`). See [Causes of refusing a call](#causes-of-refusing-a-call-portaswitch) |
 | `CAPABILITIES_SESSION_AUTO_TERMINATE` | `true` | Lets users choose after how many idle days Core ends their sessions. Stored and enforced by Core, which refuses the setting while this is off (WT-1789) |
 
 ## PortaSwitch adapter settings
@@ -168,6 +169,8 @@ variables without a default are mandatory — the adapter does not start without
 | `PORTASWITCH_DEFAULT_ACCOUNT_MAX_DEVICE_SWITCHES` | no | unset — no limit | See [Device and session limits](#device-and-session-limits-portaswitch) |
 | `PORTASWITCH_DEVICE_LIMITS_CACHE_TTL` | no | `60` | See [Device and session limits](#device-and-session-limits-portaswitch) |
 | `PORTASWITCH_CRM_HOST_CUSTOM_FIELD` | no | empty — not read | See [CRM of the company](#crm-of-the-company-portaswitch) |
+| `PORTASWITCH_CALL_REFUSAL_POLICY_CACHE_TTL` | no | `300` | See [Causes of refusing a call](#causes-of-refusing-a-call-portaswitch) |
+| `PORTASWITCH_CALL_REFUSAL_CAUSES_CACHE_TTL` | no | `300` | See [Causes of refusing a call](#causes-of-refusing-a-call-portaswitch) |
 | `OTP_IGNORE_ACCOUNTS` | no | empty | Sign-in identifiers whose OTP is accepted even when PortaBilling rejects the code — test and review accounts only |
 | `OTP_STORAGE_COLLECTION` | no | unset — process memory | Firestore collection that keeps pending OTPs. Unset, they live in the process's memory, which breaks OTP sign-in when more than one instance serves requests |
 | `OTP_STORAGE_TTL_MINUTES` | no | `30` | Firestore only: the `expires_at` written on each pending OTP. Cleanup needs a Firestore TTL policy on that field |
@@ -649,3 +652,66 @@ The answer is reused for 5 minutes per company, so an address changed in PortaBi
 reaches Core within that time. A read is given 5 seconds, so a switch that does not answer
 costs the CRM address and not the whole user info. A failed read is logged as a warning, serves
 the last answer for the company, however old, and is not tried again for 30 seconds.
+
+## Causes of refusing a call (PortaSwitch)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CAPABILITIES_CALL_REFUSAL_CAUSES` | `true` | Advertises `callRefusalCauses` and serves `GET /user/call-refusal-causes`. Set to `0`, the route answers 501 |
+| `PORTASWITCH_CALL_REFUSAL_POLICY_CACHE_TTL` | `300` | Seconds to reuse which Voice calls service policy an account has. `0` reads it on every request; a blank value means the default |
+| `PORTASWITCH_CALL_REFUSAL_CAUSES_CACHE_TTL` | `300` | Seconds to reuse the code -> cause list of a service policy. `0` reads it on every request; a blank value means the default |
+
+PortaSIP answers every outgoing call PortaBilling refuses with 403, whatever the reason.
+An operator can give each reason its own SIP code in the account's Voice calls service
+policy (the "Response codes" tab, attribute `sip.response_code_overrides`). The route
+tells Core which code stands for which reason for the signed-in user:
+
+```json
+{"items": [{"code": 402, "cause": "payment_required"}, {"code": 499, "cause": "destination_not_covered"}]}
+```
+
+| Cause | PortaBilling explanation ids |
+|---|---|
+| `destination_not_covered` | `cld_blocked` |
+| `payment_required` | `zero_balance`, `insufficient_balance`, `credit_limit`, `funds_locked`, `spend_limit_exceeded` |
+
+The table lives in one place, `CALL_REFUSAL_CAUSE_EXPLANATIONS` in
+`app/bss/adapters/portaswitch/serializer.py`; any other id has no cause.
+
+- A code is listed at most once, and only when it can mean one cause. A code the policy
+  gives to ids of different causes, or to an id with a cause and an id without one, is
+  left out.
+- A code a call also ends with for reasons that are not billing ones is never listed:
+  403, which PortaSIP answers for every reason the policy does not override, and the codes
+  of an ordinary call outcome - 404, 408, 410, 480, 484, 486, 487, 488, 500, 502, 503,
+  504, 600, 603, 604, 606, 607, 608 (`CALL_OUTCOME_CODES` in `serializer.py`). Core adds
+  the cause to every refused call with a listed code, so giving one of these to a billing
+  reason would make an ordinary failed call - a callee offline, busy or not answering -
+  say "not enough funds". Give each billing reason a code of its own, such as 402 for the
+  funds reasons and 499 for a number with no rate.
+- Set the codes in the policy only once the app that shows the cause is out: an older
+  build shows no message for a refused call whose code is not 403.
+- A rule that cannot be read, or whose code is outside 400-699, is skipped. PortaBilling
+  itself stores only a whole number between 400 and 699.
+- `{"items": []}` means there is nothing to tell: the account has no Voice calls service
+  policy, or the policy overrides no code that means one cause.
+
+The account is the one the session was confirmed for when it was validated, with no
+request of its own. Two reads
+through the admin realm stand behind the answer: the account's service features, for
+the policy in effect, and the policy itself. Each is reused for its own time,
+`PORTASWITCH_CALL_REFUSAL_POLICY_CACHE_TTL` per account and
+`PORTASWITCH_CALL_REFUSAL_CAUSES_CACHE_TTL` per policy (5 minutes each by default), so
+one policy read serves every account it is assigned to. A policy assigned to an account
+in PortaBilling reaches Core within the first, a code changed inside a policy within the
+second. Where that has to be immediate - a test stand that changes the policy right
+before a call - set both to `0`. A value that is not a non-negative whole number fails
+start-up. A read is given 5 seconds. A failed
+read is logged as a warning, serves the last answer while it is at most an hour old, and
+is not tried again for 30 seconds; with no answer that young the route answers 500
+`external_api_issue`
+instead of an empty list, so that Core does not keep "no mapping" by mistake. Requests
+for one account, or one policy, that arrive while it is being read wait for that one
+read. The caches are per process: workers and replicas do not share them. The admin
+account needs read access to `Account/get_account_info` and
+`ServicePolicy/get_service_policy_info`.
