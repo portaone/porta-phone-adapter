@@ -18,6 +18,24 @@
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "20efae74_66b053db",
+        "filename": "app/bss/adapters/portaswitch/stale_ttl_cache.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 29,
+      "author": {
+        "id": 847
+      },
+      "writtenOn": "2026-12-02T08:03:00Z",
+      "side": 1,
+      "message": "Done",
+      "parentUuid": "1d8dd8b3_a631ceee",
+      "revId": "7d1bc9bd9026bf5b08daa61d5fa46c9bb832666b",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "12547d67_18d05c1b",
@@ -35,6 +53,24 @@
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "0e03d7a7_f2dca6da",
+        "filename": "app/bss/adapters/portaswitch/stale_ttl_cache.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 37,
+      "author": {
+        "id": 847
+      },
+      "writtenOn": "2026-12-02T08:03:00Z",
+      "side": 1,
+      "message": "Done",
+      "parentUuid": "12547d67_18d05c1b",
+      "revId": "7d1bc9bd9026bf5b08daa61d5fa46c9bb832666b",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "826f984c_c29de30e",
@@ -48,6 +84,24 @@
       "writtenOn": "2026-12-01T21:28:34Z",
       "side": 1,
       "message": "[Medium] `except Exception` hides bugs in `read` as \"switch unavailable\".\n\nA TypeError, KeyError or parsing error inside read() is logged as a \"Cannot read ...\" warning, then the cache silently serves the stale value (or raises StaleTtlCacheReadError, which the caller turns into None) and puts the key on a retry_after pause. The CRM lookup behaved the same way before, but for a shared class that call-refusal decisions will rely on, please catch only transport errors and timeouts (asyncio.TimeoutError, network and adapter API errors). If that is not practical, at least log unexpected errors with a traceback (logging.exception) so they are not mistaken for a switch outage.",
+      "revId": "7d1bc9bd9026bf5b08daa61d5fa46c9bb832666b",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "4cc62b79_e49410a6",
+        "filename": "app/bss/adapters/portaswitch/stale_ttl_cache.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 81,
+      "author": {
+        "id": 847
+      },
+      "writtenOn": "2026-12-02T08:03:00Z",
+      "side": 1,
+      "message": "Done",
+      "parentUuid": "826f984c_c29de30e",
       "revId": "7d1bc9bd9026bf5b08daa61d5fa46c9bb832666b",
       "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
     }
