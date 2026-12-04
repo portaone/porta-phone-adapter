@@ -28,6 +28,8 @@ os.environ.setdefault("PORTASWITCH_ADMIN_API_TOKEN", "token")
 os.environ.setdefault("PORTASWITCH_SIP_SERVER_HOST", "1.2.3.4")
 
 from bss.adapters.portaswitch.adapter import PortaSwitchAdapter
+from bss.adapters.portaswitch.config import PortaSwitchSettings
+from bss.models import DeliveryChannel
 from bss.types import UserInfo
 from report_error import WebTritErrorException
 
@@ -91,6 +93,7 @@ def adapter(accounts, allowed_addons=(ALLOWED_ADDON,)):
     subject._portaswitch_settings = types.SimpleNamespace(
         ALLOWED_ADDONS=list(allowed_addons),
         ADMIN_API_TOKEN="token",
+        OTP_DELIVERY_CHANNELS=PortaSwitchSettings.model_fields["OTP_DELIVERY_CHANNELS"].default,
     )
     return subject
 
@@ -121,7 +124,7 @@ class TestGenerateOTPAddonCheck:
 
         response = await subject.generate_otp(UserInfo(user_id=ALIAS_ID))
 
-        assert subject._admin_api.created_otps == [(MASTER_I_ACCOUNT, PortaSwitchAdapter.OTP_DELIVERY_CHANNEL)]
+        assert subject._admin_api.created_otps == [(MASTER_I_ACCOUNT, DeliveryChannel.email)]
         # The OTP is still bound to the master account, and the alias stays the user_ref.
         assert subject._otp_storage.stored == [(response.otp_id.root, MASTER_I_ACCOUNT, ALIAS_ID, None)]
 
@@ -132,7 +135,7 @@ class TestGenerateOTPAddonCheck:
         await subject.generate_otp(UserInfo(user_id=MASTER_ID))
 
         assert subject._admin_api.lookups == [{"id": MASTER_ID}]
-        assert subject._admin_api.created_otps == [(MASTER_I_ACCOUNT, PortaSwitchAdapter.OTP_DELIVERY_CHANNEL)]
+        assert subject._admin_api.created_otps == [(MASTER_I_ACCOUNT, DeliveryChannel.email)]
 
     @pytest.mark.asyncio
     async def test_master_without_the_addon_is_rejected(self):
@@ -164,7 +167,7 @@ class TestGenerateOTPAddonCheck:
 
         await subject.generate_otp(UserInfo(user_id=ALIAS_ID))
 
-        assert subject._admin_api.created_otps == [(MASTER_I_ACCOUNT, PortaSwitchAdapter.OTP_DELIVERY_CHANNEL)]
+        assert subject._admin_api.created_otps == [(MASTER_I_ACCOUNT, DeliveryChannel.email)]
 
 
 # --------------------------------------------------------------------------- #

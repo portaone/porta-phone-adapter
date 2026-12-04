@@ -165,6 +165,7 @@ variables without a default are mandatory — the adapter does not start without
 | `PORTASWITCH_HIDE_BALANCE_IN_USER_INFO` | no | `false` | Leave the balance out of the user info |
 | `PORTASWITCH_SELF_CONFIG_PORTAL_URL` | no | unset | When set, `POST /custom/private/custom-pages` offers a "Self-config Portal" page at this URL with `?token=<access token>` appended. Needs `CAPABILITIES_CUSTOM_METHODS` |
 | `PORTASWITCH_ALLOWED_ADDONS` | no | empty — no restriction | See [Add-on restricted sign-in](#add-on-restricted-sign-in-portaswitch) |
+| `PORTASWITCH_OTP_DELIVERY_CHANNELS` | no | `email` | See [OTP code by SMS](#otp-code-by-sms-portaswitch) |
 | `PORTASWITCH_DEFAULT_ACCOUNT_MAX_DEVICES` | no | unset — no limit | See [Device and session limits](#device-and-session-limits-portaswitch) |
 | `PORTASWITCH_DEFAULT_ACCOUNT_MAX_DEVICE_SWITCHES` | no | unset — no limit | See [Device and session limits](#device-and-session-limits-portaswitch) |
 | `PORTASWITCH_DEVICE_LIMITS_CACHE_TTL` | no | `60` | See [Device and session limits](#device-and-session-limits-portaswitch) |
@@ -606,6 +607,46 @@ Review accounts listed in `OTP_IGNORE_ACCOUNTS` should keep signing in by id. Th
 is compared with what the user typed, and an email is not unique in PortaBilling: once
 the review account is closed, an email entry would let any other account holding that
 address in without a valid code.
+
+## OTP code by SMS (PortaSwitch)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORTASWITCH_OTP_DELIVERY_CHANNELS` | `email` | How the OTP sign-in code is sent: `sms`, `email`, or both in the order to try them, separated by `;`. An unknown name fails start-up; an empty value means the default |
+
+The code goes by the first channel PortaBilling can reach the account on (WT-2443).
+PortaBilling sends an SMS to the account's **Alt. phone** (Account → Personal → General
+info → Address info; `phone2` in the API) and an email to the account's email. With `sms;email` an
+account that has an Alt. phone gets an SMS and one without gets an email; with a single
+channel an account without that recipient is refused. A channel is passed over only when
+PortaBilling refuses it for a missing recipient (`Server.AccessControl.empty_rec_phone_num`,
+`Server.AccessControl.empty_rec_and_bcc`), and a refused try leaves no code behind. Any
+other error ends the request. When no channel can reach the account the answer is `422
+delivery_channel_unspecified`.
+
+`otp-create` answers with the channel used as `delivery_channel`, and the apps word the
+code screen by it. `delivery_from` is the environment's notification email for an email and
+empty for an SMS. Switch an instance to `sms` only once its apps show the SMS wording: an
+older app tells the user to look in their email.
+
+What the switch needs for SMS, none of which the adapter can check:
+
+- The environment sends SMS notifications: Configurator, `Notifications.SendSmsVia` is
+  `IMGate` (a SIP MESSAGE through PortaSIP, routed like any message to an SMS vendor
+  connection) or `iPaaS`, and `Notifications.SendSmsFromPhone` holds the sender number.
+  Any SMS notification of PortaBilling shows whether it works.
+- The Alt. phone is in the format the SMS route takes, usually international digits.
+- The text is PortaBilling's one-time password notification template, translated there.
+
+PortaBilling answers success once the SMS is handed to PortaSIP, so an SMS lost on the way
+is not seen here, and the user's only remedy is to ask for a new code. Nothing limits how
+many codes are requested, and each SMS is paid for: the recipient is always the account's
+own Alt. phone, but a script requesting codes for many account ids costs the operator.
+
+Accounts in `OTP_IGNORE_ACCOUNTS` (app store review accounts) still have a code sent: only
+its check is skipped. With `sms` as the only channel such an account needs an Alt. phone, or
+it is refused with `422 delivery_channel_unspecified`, and every review sign-in costs an SMS.
+`sms;email` lets a review account without an Alt. phone keep getting its code by email.
 
 ## Device and session limits (PortaSwitch)
 

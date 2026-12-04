@@ -187,6 +187,15 @@ means the documented template to copy does not honour either mechanism.
   them all and refuses past `EMAIL_LOOKUP_MAX_ROWS` rather than decide on a partial
   list. It then re-reads the match with `get_account_info`, because the list rows carry
   no `assigned_addons` and the add-on gate would refuse every account.
+- **The OTP channel is a list, tried in order (WT-2443).** `PORTASWITCH_OTP_DELIVERY_CHANNELS`
+  (`sms`, `email`, default `email`) decides how `create_otp` sends the code. The next
+  channel is tried only on `OTP_NO_RECIPIENT_FAULTS`, PortaBilling's own "this account has
+  no email / no Alt. phone" faults, so the adapter never guesses which field PortaBilling
+  reads for a recipient, and PortaBilling discards the code of a refused try
+  (PortaBilling's own `_discard_otp`, `Porta/OTP/Operation/Abstract.pm`). Never move on for any other error or for `success: 0`: the code may
+  have gone out, and a second channel would send a second one. An SMS `success` only
+  means handed to PortaSIP. `delivery_from` stays the notification email and is `None`
+  for an SMS, because Core's schema types it as an email.
 - **Causes of refusing a call** (`callRefusalCauses`, `GET /user/call-refusal-causes`).
   Two admin reads, each behind its own `StaleTtlCache` (`stale_ttl_cache.py`, shared
   with the CRM lookup - use it for the next such read instead of another hand-made
@@ -462,6 +471,9 @@ When adding a config option, a route, a capability or any user-facing behaviour:
 - keep the route's FastAPI `description`/`response_model` accurate — that text *is* the
   published OpenAPI spec;
 - update this file when a load-bearing constraint changes;
-- add it to `webtrit_deploy_internal` (Helm `values.yaml` + ConfigMap template).
+- add it to the Helm chart, Gerrit `porta-phone/addon_mart_scheme`, `webtrit-addon-mart/`:
+  `chart/values.yaml` and `chart/templates/_adapter.tpl`, and for the iPaaS form
+  `templates/wt.yaml` and both `*-config-schema.json`. The GitHub `webtrit_deploy_internal`
+  is an old copy that no longer ships.
 
 This applies to every change — documentation is part of the definition of done.

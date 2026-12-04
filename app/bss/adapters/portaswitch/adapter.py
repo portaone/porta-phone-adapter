@@ -153,6 +153,15 @@ CALL_QUEUE_COUNTERS_TTL: Final[int] = 5
 #: ever, so OTP sign-ins don't pay a switch round trip for it each time (WT-1663).
 ENV_EMAIL_CACHE_TTL: Final[int] = 3600
 
+#: tuple: AccessControl/create_otp's faults for an account it cannot send the code to by
+#: the channel asked for: no email, no Alt. phone (phone2) for an SMS. Only these move an
+#: OTP request on to the next configured channel (WT-2443); PortaBilling drops the code of
+#: a refused try, so the account never holds two.
+OTP_NO_RECIPIENT_FAULTS: Final[tuple] = (
+    "Server.AccessControl.empty_rec_and_bcc",
+    "Server.AccessControl.empty_rec_phone_num",
+)
+
 #: object: Sentinel telling "nothing usable in the cache" apart from a cached None,
 #: which legitimately means "the counters are unknown for this customer right now".
 _COUNTERS_CACHE_MISS: Final = object()
@@ -385,7 +394,6 @@ class PortaSwitchAdapter(BSSAdapter):
     """
 
     VERSION: Final[str] = "1.7.4"
-    OTP_DELIVERY_CHANNEL: Final[DeliveryChannel] = DeliveryChannel.email
     # Served in /system-info; the apps pick the sign-in field's wording and keyboard from
     # it. An email is accepted too, looked up when no account has it as its id (WT-2212).
     OTP_LOGIN_IDENTIFIERS = ('phone_number', 'email')
@@ -816,68 +824,102 @@ class PortaSwitchAdapter(BSSAdapter):
     async def generate_otp(self, user: UserInfo) -> OTPCreateResponse:
         """Requests PortaSwitch to generate and send an OTP code to the user.
 
+        The code goes by the first of PORTASWITCH_OTP_DELIVERY_CHANNELS the account can
+        receive (WT-2443).
+
         Parameters:
             user (UserInfo): The object containing the user identifier.
 
         Returns:
             OTPCreateResponse: Information about the created OTP, including the OTP ID,
-                delivery channel, and sender address.
+                the channel it was sent by, and, for an email, the sender address.
 
         Raises:
-            WebTritErrorException: If the account is not found, a delivery channel is unspecified,
-                or OTP generation fails.
+            WebTritErrorException: If the account is not found, no configured channel can
+                reach it, or OTP generation fails.
         """
-        try:
-            # The notification email is read before create_otp, not after it: once the
-            # code is sent, a slow or failed switch call would turn the request into an
-            # error, and the client's retry would send the user a second code (WT-1663).
-            account_resp, delivery_from = await asyncio.gather(
-                self._admin_api.get_account_info(id=user.user_id),
-                self._notification_email(),
-            )
-            account_info = account_resp.get("account_info")
-            if not account_info:
-                account_info = await self._find_account_by_email(user.user_id)
+        channels = self._portaswitch_settings.OTP_DELIVERY_CHANNELS
+        # The notification email is read before create_otp, not after it: once the
+        # code is sent, a slow or failed switch call would turn the request into an
+        # error, and the client's retry would send the user a second code (WT-1663).
+        # It is only shown for an email, so it is not read when no email can be sent.
+        account_resp, notification_email = await asyncio.gather(
+            self._admin_api.get_account_info(id=user.user_id),
+            self._notification_email() if DeliveryChannel.email in channels else asyncio.sleep(0),
+        )
+        account_info = account_resp.get("account_info")
+        if not account_info:
+            account_info = await self._find_account_by_email(user.user_id)
+        if not account_info:
+            raise not_found_user_error(user.user_id)
+
+        # If the provided identifier refers to an alias, resolve to the master account,
+        # as authenticate does: add-ons are assigned to the master, and the OTP has to
+        # be created for it as well (WT-1926). A beneficiary is not resolved: the OTP
+        # is its own, and its row already carries the add-ons it inherits (WT-2209).
+        if not _is_beneficiary(account_info) and (master_id := account_info.get("i_master_account")):
+            account_info = (await self._admin_api.get_account_info(i_account=master_id)).get("account_info")
             if not account_info:
                 raise not_found_user_error(user.user_id)
 
-            # If the provided identifier refers to an alias, resolve to the master account,
-            # as authenticate does: add-ons are assigned to the master, and the OTP has to
-            # be created for it as well (WT-1926). A beneficiary is not resolved: the OTP
-            # is its own, and its row already carries the add-ons it inherits (WT-2209).
-            if not _is_beneficiary(account_info) and (master_id := account_info.get("i_master_account")):
-                account_info = (await self._admin_api.get_account_info(i_account=master_id)).get("account_info")
-                if not account_info:
-                    raise not_found_user_error(user.user_id)
+        if self._portaswitch_settings.ALLOWED_ADDONS:
+            self._check_allowed_addons(account_info)
 
-            if self._portaswitch_settings.ALLOWED_ADDONS:
-                self._check_allowed_addons(account_info)
+        i_account = account_info["i_account"]
+        channel = await self._create_otp_by_first_reachable_channel(i_account, channels)
 
-            i_account = account_info["i_account"]
-            success: int = (await self._admin_api.create_otp(i_account, self.OTP_DELIVERY_CHANNEL))["success"]
+        otp_id: str = generate_otp_id()
+        # WT-1686: remember the admin session that created this OTP so that
+        # verification can run under the same PortaSwitch session even when a
+        # different adapter replica handles otp-verify. The session token is
+        # encrypted at rest (key derived from ADMIN_API_TOKEN).
+        bss_token = self._admin_api.current_access_token()
+        stored_token = encrypt_secret(bss_token, self._portaswitch_settings.ADMIN_API_TOKEN) if bss_token else None
+        # OTP storage may be Firestore-backed (blocking I/O) — keep it off the loop.
+        await asyncio.to_thread(self._otp_storage.store, otp_id, i_account, user.user_id, stored_token)
+
+        # Core types delivery_from as an email; the SMS sender is not readable over the API.
+        return OTPCreateResponse(
+            otp_id=OtpId(otp_id),
+            delivery_channel=channel,
+            delivery_from=notification_email if channel == DeliveryChannel.email else None,
+        )
+
+    async def _create_otp_by_first_reachable_channel(
+        self, i_account: int, channels: List[DeliveryChannel]
+    ) -> DeliveryChannel:
+        """Has PortaBilling send the OTP by the first channel that reaches the account.
+
+        A channel is passed over only when create_otp refuses it for a missing recipient
+        (OTP_NO_RECIPIENT_FAULTS). Every other error ends the request, and so does an
+        answer without success: trying the next channel then could send the user a second
+        code. Delivery itself is not known: for an SMS, success means PortaBilling handed
+        the message to PortaSIP.
+
+        Returns:
+            DeliveryChannel: The channel the code was sent by.
+
+        Raises:
+            WebTritErrorException: 422 delivery_channel_unspecified when every channel was
+                refused for a missing recipient, or the error of the failed try.
+        """
+        for channel in channels:
+            try:
+                success: int = (await self._admin_api.create_otp(i_account, channel))["success"]
+            except WebTritErrorException as error:
+                if extract_fault_code(error) not in OTP_NO_RECIPIENT_FAULTS:
+                    raise
+                logging.info(f"Account {i_account} has no recipient for an OTP by {channel.value}")
+                continue
+
             if not success:
+                # Likely a switch that cannot send by this channel (for SMS: Notifications.SendSmsVia);
+                # the client only sees a generic 500, so the channel is named here.
+                logging.warning(f"create_otp by {channel.value} for account {i_account} answered success=0")
                 raise external_api_issue_error()
+            return channel
 
-            otp_id: str = generate_otp_id()
-            # WT-1686: remember the admin session that created this OTP so that
-            # verification can run under the same PortaSwitch session even when a
-            # different adapter replica handles otp-verify. The session token is
-            # encrypted at rest (key derived from ADMIN_API_TOKEN).
-            bss_token = self._admin_api.current_access_token()
-            stored_token = encrypt_secret(bss_token, self._portaswitch_settings.ADMIN_API_TOKEN) if bss_token else None
-            # OTP storage may be Firestore-backed (blocking I/O) — keep it off the loop.
-            await asyncio.to_thread(self._otp_storage.store, otp_id, i_account, user.user_id, stored_token)
-
-            return OTPCreateResponse(
-                otp_id=OtpId(otp_id), delivery_channel=self.OTP_DELIVERY_CHANNEL, delivery_from=delivery_from
-            )
-
-        except WebTritErrorException as error:
-            fault_code = extract_fault_code(error)
-            if fault_code in ("Server.AccessControl.empty_rec_and_bcc",):
-                raise delivery_channel_unspecified_error()
-
-            raise error
+        raise delivery_channel_unspecified_error()
 
     async def _find_account_by_email(self, user_ref: str) -> Optional[dict]:
         """Resolve an OTP sign-in identifier that is no account id as the account's email (WT-2212).
