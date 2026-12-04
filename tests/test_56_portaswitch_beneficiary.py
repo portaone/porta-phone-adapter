@@ -150,6 +150,7 @@ def adapter(addons=(ALLOWED_ADDON,), allowed_addons=(ALLOWED_ADDON,), account_fi
         DEFAULT_ACCOUNT_MAX_DEVICES=None,
         DEFAULT_ACCOUNT_MAX_DEVICE_SWITCHES=None,
         DEVICE_LIMITS_CACHE_TTL=0,
+        OTP_DELIVERY_CHANNELS=PortaSwitchSettings.model_fields["OTP_DELIVERY_CHANNELS"].default,
     )
     return subject
 
