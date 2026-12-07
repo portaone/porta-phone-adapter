@@ -4,6 +4,7 @@ from typing import Optional, List, Union
 from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
+from bss.models import DeliveryChannel
 from .types import (
     PortaSwitchContactsSelectingMode,
     PortaSwitchExtensionType,
@@ -30,6 +31,8 @@ DEFAULT_CALL_REFUSAL_POLICY_CACHE_TTL = 300
 #: Seconds to reuse the SIP response code -> cause list of a service policy. One policy
 #: serves every account it is assigned to.
 DEFAULT_CALL_REFUSAL_CAUSES_CACHE_TTL = 300
+#: The channels PortaBilling's AccessControl/create_otp can send an account's code by.
+OTP_DELIVERY_CHANNELS_SUPPORTED = (DeliveryChannel.sms, DeliveryChannel.email)
 
 
 def parse_string_list(value: Union[List, str, int, None]) -> List[str]:
@@ -137,6 +140,14 @@ class PortaSwitchSettings(BaseSettings):
     HIDE_BALANCE_IN_USER_INFO: Optional[bool] = False
     SELF_CONFIG_PORTAL_URL: Optional[str] = None
     ALLOWED_ADDONS: Union[List[str], str] = []
+    # How the OTP sign-in code is sent, as an ordered list of `sms` and `email` (WT-2443):
+    # the first channel PortaBilling can reach the account on wins. An SMS goes to the
+    # account's Alt. phone (Subscribers.phone2), and only where the switch is set up to
+    # send SMS notifications. The default keeps the email every instance sent until now.
+    # The `str` in the type is load-bearing: pydantic-settings JSON-decodes a list field from
+    # the environment, and without a `str` alternative "sms;email" fails start-up before the
+    # validator below gets to split it.
+    OTP_DELIVERY_CHANNELS: Union[List[DeliveryChannel], str] = [DeliveryChannel.email]
     # Device and session limits handed to Core on every sign-in (WT-2005). The account's
     # own portaphone_max_devices / portaphone_max_device_switches custom fields win; these
     # apply when the account has none, or when its fields cannot be read. Unset or 0
@@ -347,6 +358,32 @@ class PortaSwitchSettings(BaseSettings):
     @classmethod
     def decode_allowed_addons(cls, v: Union[List, str, int, None]) -> List[str]:
         return parse_string_list(v)
+
+    @field_validator("OTP_DELIVERY_CHANNELS", mode='before')
+    @classmethod
+    def decode_otp_delivery_channels(cls, v: Union[List, str, None]) -> List[DeliveryChannel]:
+        # Blank means the default: the chart renders an unset value as "". Anything that
+        # is not a channel PortaBilling sends by fails start-up rather than being dropped,
+        # so a typo cannot quietly change where codes go. A repeated name adds nothing.
+        # pydantic-settings JSON-decodes the variable first, so an object arrives here as a
+        # dict: refused too, rather than read as the default. (A JSON null never gets here:
+        # pydantic-settings reads it as unset.)
+        if not isinstance(v, (str, list)):
+            raise ValueError(f"OTP delivery channels must be names separated by ';', not {v!r}")
+        if isinstance(v, list):
+            v = [x.value if isinstance(x, DeliveryChannel) else x for x in v]
+        names = parse_string_list(v)
+        if not names:
+            return [DeliveryChannel.email]
+        channels = []
+        for name in names:
+            channel = next((c for c in OTP_DELIVERY_CHANNELS_SUPPORTED if c.value == name.lower()), None)
+            if channel is None:
+                supported = ", ".join(c.value for c in OTP_DELIVERY_CHANNELS_SUPPORTED)
+                raise ValueError(f"unknown OTP delivery channel {name!r}: use {supported}, separated by ';'")
+            if channel not in channels:
+                channels.append(channel)
+        return channels
 
     model_config = {
         "env_prefix": "PORTASWITCH_",
