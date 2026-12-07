@@ -12,6 +12,9 @@ from bss.models import DeliveryChannel
 from report_error import WebTritErrorException
 from request_trace import sanitize_data
 
+#: AccessControl/create_otp's notification_type for each channel the adapter sends a code by.
+OTP_NOTIFICATION_TYPES = {DeliveryChannel.email: "mail", DeliveryChannel.sms: "sms"}
+
 
 class AdminAPI(MediaResponseMixin, AsyncHTTPAPIConnectorWithLogin):
     """Provides an access to Admin realm of the PortaSwitch API (async, WT-1720)."""
@@ -313,11 +316,16 @@ class AdminAPI(MediaResponseMixin, AsyncHTTPAPIConnectorWithLogin):
         )
 
     async def create_otp(self, user_ref: str, delivery_channel: DeliveryChannel) -> dict:
-        """Requests PortaSwitch to generate an OTP token.
+        """Requests PortaSwitch to generate an OTP token and send it to the account.
+
+        PortaBilling sends an email to the account's email and an SMS to its Alt. phone
+        (Subscribers.phone2). An account without that recipient is refused with
+        Server.AccessControl.empty_rec_and_bcc or empty_rec_phone_num, and no code is kept.
 
         Parameters:
             :user_ref (str): The identifier of the account (i_account) for which to generate
                 the OTP.
+            :delivery_channel (DeliveryChannel): email or sms.
 
         Returns:
             :(dict): The API method execution result.
@@ -329,7 +337,7 @@ class AdminAPI(MediaResponseMixin, AsyncHTTPAPIConnectorWithLogin):
             params={
                 "send_to": "account",
                 "id": user_ref,
-                "notification_type": "mail" if delivery_channel == DeliveryChannel.email else delivery_channel,
+                "notification_type": OTP_NOTIFICATION_TYPES[delivery_channel],
                 "operation": "General",
             },
         )

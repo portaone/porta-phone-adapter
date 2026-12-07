@@ -23,6 +23,7 @@ os.environ.setdefault("PORTASWITCH_SIP_SERVER_HOST", "1.2.3.4")
 
 from bss.adapters.portaswitch import adapter as adapter_module
 from bss.adapters.portaswitch.adapter import PortaSwitchAdapter
+from bss.adapters.portaswitch.config import PortaSwitchSettings
 from bss.types import UserInfo
 from report_error import WebTritErrorException
 
@@ -90,7 +91,11 @@ def adapter(accounts, allowed_addons=(ADDON,)):
     subject._init_env_email_cache_state()
     subject._admin_api = FakeAdminAPI(accounts)
     subject._otp_storage = FakeOTPStorage()
-    subject._portaswitch_settings = types.SimpleNamespace(ALLOWED_ADDONS=list(allowed_addons), ADMIN_API_TOKEN="token")
+    subject._portaswitch_settings = types.SimpleNamespace(
+        ALLOWED_ADDONS=list(allowed_addons),
+        ADMIN_API_TOKEN="token",
+        OTP_DELIVERY_CHANNELS=PortaSwitchSettings.model_fields["OTP_DELIVERY_CHANNELS"].default,
+    )
     return subject
 
 
