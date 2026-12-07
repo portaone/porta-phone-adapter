@@ -91,6 +91,8 @@ class FakeNetSapiensV1:
         self.token_user = {}
         self.refresh_user = {}
         self.revoked_refresh = set()
+        # whether a refresh grant's answer names the user, as the documented token answer does
+        self.refresh_names_user = False
         # the only domain the service account reaches (None: every one)
         self.service_domain = None
         # contact presence: 1002 has a registered device
@@ -174,7 +176,10 @@ class FakeNetSapiensV1:
             self.token_user[token] = self.refresh_user.get(d["refresh_token"])
             self.refresh_user[f"ref-{self.issued}"] = self.token_user[token]
             # as NetSapiens may: no scope in a refresh grant's answer
-            return FakeResponse({"access_token": token, "refresh_token": f"ref-{self.issued}", "expires_in": 3600})
+            answer = {"access_token": token, "refresh_token": f"ref-{self.issued}", "expires_in": 3600}
+            if self.refresh_names_user:
+                answer["uid"] = f"{self.token_user[token]}@{DOMAIN}"
+            return FakeResponse(answer)
         return FakeResponse(None, 400)
 
     def api(self, d):
@@ -287,10 +292,10 @@ def adapter(monkeypatch, ns):
     return make_adapter(monkeypatch)
 
 
-def sso_token(sub=f"1003@{DOMAIN}"):
+def sso_token(sub=f"1003@{DOMAIN}", **extra):
     now = int(time.time())
     return jwt.encode({"iss": "your-saas", "aud": "portadialer", "sub": sub, "jti": uuid.uuid4().hex,
-                       "iat": now, "exp": now + 60}, SSO_SECRET, algorithm="HS256")
+                       "iat": now, "exp": now + 60, **extra}, SSO_SECRET, algorithm="HS256")
 
 
 def session_of(adapter, user="1003"):
@@ -833,6 +838,81 @@ class TestOwnToken:
         client = netsapiens.NetsapiensClient(domain=DOMAIN, api_version="v1", client_id="cid", client_secret="cs")
         assert client.v1_problem() is None
         assert netsapiens.NetsapiensClient(domain=DOMAIN, api_version="v1").v1_problem()
+
+
+def saas_tokens(ns, user, password):
+    """The pair of NetSapiens tokens the customer's SaaS got for the user, through the same OAuth client"""
+    data = ns.oauth(dict(grant_type="password", client_id="cid", client_secret="csecret",
+                         username=f"{user}@{DOMAIN}", password=password)).json()
+    ns.token_calls.clear()
+    return {"ns_access_token": data["access_token"], "ns_refresh_token": data["refresh_token"]}
+
+
+class TestSsoWithUserTokens:
+    """The SaaS passes the user's own NetSapiens tokens in its sign-in token: no service account"""
+
+    def test_the_user_acts_with_its_own_token(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        session = adapter.autoprovision_session(sso_token(f"1003@{DOMAIN}", **saas_tokens(basic, "1003", "pw1003")))
+        user = UserInfo(user_id=f"1003@{DOMAIN}")
+        adapter.validate_session(token_of(session))
+        assert adapter.retrieve_user(session, user).sip.username == "1003a"
+        assert {c.numbers.ext for c in adapter.retrieve_contacts(session, user)} == {"1001", "1002"}
+        assert set(c["_as"] for c in basic.calls) == {"1003"}
+        # the refresh token was exchanged at once, and with nothing but it
+        assert [t["grant_type"] for t in basic.token_calls] == ["refresh_token"]
+
+    def test_the_embedded_sign_in_page_passes_them_too(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        token = sso_token(f"1003@{DOMAIN}", **saas_tokens(basic, "1003", "pw1003"))
+        session = adapter.signup({"sso_token": token})
+        assert adapter.retrieve_user(session, UserInfo(user_id=f"1003@{DOMAIN}")).sip.username == "1003a"
+
+    def test_the_session_is_refreshed_with_the_rotated_refresh_token(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        tokens = saas_tokens(basic, "1003", "pw1003")
+        session = adapter.autoprovision_session(sso_token(f"1003@{DOMAIN}", **tokens))
+        # NetSapiens replaced the refresh token the SaaS passed: the session must not use it again
+        basic.revoked_refresh.add(tokens["ns_refresh_token"])
+        refreshed = adapter.refresh_session(getattr(session.refresh_token, "root", session.refresh_token))
+        assert basic.token_calls[-1]["refresh_token"] != tokens["ns_refresh_token"]
+        assert adapter.retrieve_user(refreshed, UserInfo(user_id=f"1003@{DOMAIN}")).sip.username == "1003a"
+
+    def test_a_refused_refresh_token_refuses_the_sign_in(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        tokens = saas_tokens(basic, "1003", "pw1003")
+        basic.revoked_refresh.add(tokens["ns_refresh_token"])
+        with pytest.raises(WebTritErrorException) as e:
+            adapter.autoprovision_session(sso_token(f"1003@{DOMAIN}", **tokens))
+        assert (e.value.status_code, e.value.code) == (401, "invalid_token")
+
+    def test_the_tokens_of_another_user_refuse_the_sign_in(self, monkeypatch, basic):
+        basic.refresh_names_user = True
+        adapter = make_adapter(monkeypatch, api_key=None)
+        with pytest.raises(WebTritErrorException) as e:
+            adapter.autoprovision_session(sso_token(f"1003@{DOMAIN}", **saas_tokens(basic, "1001", "pw1001")))
+        assert (e.value.status_code, e.value.code) == (401, "invalid_token")
+        assert not basic.calls
+
+    def test_the_tokens_need_the_oauth_client(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None, client_id=None, client_secret=None)
+        with pytest.raises(WebTritErrorException) as e:
+            adapter.autoprovision_session(sso_token(f"1003@{DOMAIN}", **saas_tokens(basic, "1003", "pw1003")))
+        assert e.value.code == "invalid_token"
+
+    def test_a_locked_user_cannot_sign_in(self, monkeypatch, basic):
+        adapter = make_adapter(monkeypatch, api_key=None)
+        for row in basic.subscribers:
+            if row["user"] == "1003":
+                row["account_status"] = "locked"
+        with pytest.raises(WebTritErrorException) as e:
+            adapter.autoprovision_session(sso_token(f"1003@{DOMAIN}", **saas_tokens(basic, "1003", "pw1003")))
+        assert e.value.code == "invalid_token"
+
+    def test_without_the_tokens_the_api_key_acts_as_before(self, adapter, ns):
+        session = adapter.autoprovision_session(sso_token(f"1003@{DOMAIN}"))
+        adapter.retrieve_user(session, UserInfo(user_id=f"1003@{DOMAIN}"))
+        assert set(c["_as"] for c in ns.calls) == {"key"} and not ns.token_calls
 
 
 def ns_agent(ns, queue, user):

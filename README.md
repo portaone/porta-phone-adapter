@@ -272,7 +272,9 @@ unique `jti`; each `jti` is accepted once. It comes as `config_token` of
 `/session/auto-provision` (deeplink, QR code, web dialer widget) or as `sso_token` of
 the sign-up request (embedded sign-in page of the mobile app). After that the adapter
 acts for the user with a delegated token (`POST /ns-api/v2/jwt`, with the domain API key),
-so the user's NetSapiens password is never needed.
+so the user's NetSapiens password is never needed. On API v1 the SaaS may also pass the
+user's own NetSapiens tokens in the token (`ns_refresh_token`, and `ns_access_token`, which
+is not needed): see *API v1* below.
 
 **Sessions** keep no state in the adapter, as with PortaSwitch, so the adapter restarts
 and runs as several replicas without signing anyone out, and needs no Firestore. The
@@ -303,8 +305,16 @@ feature works the same way (`bss/adapters/netsapiens_v1.py`). The differences:
   row). The entry's admin credential - the `api_key`, or a service account
   (`service_username` / `service_password` of a user of Office Manager scope, one domain,
   or Reseller scope, with `domain` `*` and `domain_suffix`, e.g. `.1234.service`, the
-  reseller's domains) - acts only for a user signed in with a token (SSO), which has no
-  NetSapiens token of its own. The adapter signs the service account in with the password grant, refreshes
+  reseller's domains) - acts only for a user signed in with a token (SSO) that carries no
+  NetSapiens token of the user. A SaaS already integrated with NetSapiens can carry one
+  instead and need no admin credential at all: `ns_refresh_token` in its sign-in token is the
+  user's NetSapiens refresh token, issued by the entry's OAuth client (NetSapiens refreshes
+  a token only through the client that issued it). The adapter exchanges it at once with the
+  refresh grant, which tells when the token ends and whose it is: a token of a user other
+  than `sub` (when the answer names one), a refused refresh token or a locked or disabled
+  user refuses the sign-in (`401 invalid_token`). From then on the session is the one of a
+  password sign-in. NetSapiens may replace a refresh token once it is used, so the SaaS
+  passes a pair of its own for each sign-in, not the one it keeps using itself. The adapter signs the service account in with the password grant, refreshes
   its token before it ends, and signs in again when NetSapiens drops it, at most once per
   10 s so a burst of refusals is not a burst of sign-ins. The OAuth client can sign in
   users of other domains too: only users of the entry's domains are accepted, and of the
