@@ -499,8 +499,8 @@ class NetsapiensAdapter(BSSAdapter):
             if c.is_v1 and (problem := c.v1_problem()):
                 logging.error(f"NetSapiens API v1 entry {domain} cannot work: {problem}")
             elif c.is_v1 and not self._v1(c).has_admin:
-                logging.info(f"NetSapiens API v1 entry {domain} has no service account: "
-                             f"sign-in with an SSO token cannot work")
+                logging.info(f"NetSapiens API v1 entry {domain} has no service account: sign-in with an "
+                             f"SSO token works only when the token carries the user's NetSapiens tokens")
         self.refresh_ttl = int(config.get_conf_val("Sessions", "Refresh", "Expiration",
                                                    default=24 * 365)) * 3600
         # token -> (user_id, cached until): NetSapiens already confirmed whose token it is
@@ -724,10 +724,10 @@ class NetsapiensAdapter(BSSAdapter):
             error_message="User authentication error",
         )
 
-    def _sso_user(self, token: str) -> str:
-        """The NetSapiens user a token signed by the customer's SaaS vouches for.
-        Checks the signature (HS256, NETSAPIENS_SSO_SECRET), issuer, audience, expiry and that
-        the token (its jti) was not used before."""
+    def _sso_user(self, token: str) -> Tuple[str, dict]:
+        """The NetSapiens user a sign-in token vouches for, and the token's claims. The token
+        is signed by a system trusted with NETSAPIENS_SSO_SECRET (the token issuer). Checks the signature (HS256, NETSAPIENS_SSO_SECRET), issuer, audience,
+        expiry and that the token (its jti) was not used before."""
         if not self.sso_secret:
             raise_webtrit_error(501, error_message="Sign-in with a token is not configured")
         try:
@@ -751,22 +751,71 @@ class NetsapiensAdapter(BSSAdapter):
             # a short domain (101@ACME01): the user is known by the full one, which only an
             # entry of one domain tells (find_client gives no "*" entry for a short domain)
             user_id = f"{uid}@{client.domain}"
-        return user_id
+        return user_id, claims
 
-    def _session_for(self, user_id: str) -> SessionInfo:
-        """A session for a user the customer's SaaS vouched for: no password, a delegated NS token"""
+    def _session_for(self, user_id: str, claims: Optional[dict] = None) -> SessionInfo:
+        """A session for a user a sign-in token vouched for: no password. On API v1 with the
+        user's own NetSapiens refresh token in the claims, the user acts with its own token;
+        otherwise with a delegated token (API v2) or the entry's admin credential (API v1)"""
         client = self._client_for(self.split_uid(user_id)[1])
         if client.is_v1:
+            ns_refresh = str((claims or {}).get("ns_refresh_token") or "")
+            if ns_refresh:
+                return self._v1_sso_with_user_token(user_id, client, ns_refresh)
             return self._v1_session(user_id)
         token_data = self.api_client.login_delegated(NetsapiensUser(user_id=user_id, ns_client=client))
         return self._make_session(user_id, token_data)
+
+    def _v1_sso_with_user_token(self, user_id: str, client: NetsapiensClient, ns_refresh: str) -> SessionInfo:
+        """API v1 sign-in with the user's own NetSapiens refresh token, taken from the
+        ns_refresh_token claim of the sign-in token. It replaces the admin credential, which
+        a v1 system may not offer (no API key before NetSapiens 44). The refresh token is
+        exchanged at once: the answer names the user and the scope and says when the token
+        ends, which an opaque v1 access token does not, and the session then goes on exactly
+        as after a password sign-in. The token issuer gives a pair of its own for each
+        sign-in, since NetSapiens may replace a refresh token it has used."""
+        if not client.has_oauth_client:
+            raise_webtrit_error(401, error_message="NetSapiens tokens in a sign-in token need the OAuth client "
+                                                   "of the domain", extra_error_code="invalid_token")
+        backend = self._v1(client)
+        try:
+            status, data = backend.refresh_grant(ns_refresh)
+        except requests.RequestException as e:
+            logging.warning(f"Could not check the NetSapiens token of {user_id}: {e}")
+            raise_webtrit_error(500, error_message="NetSapiens is not available", extra_error_code="external_api_issue")
+        if not data:
+            if status in (400, 401, 403):
+                raise_webtrit_error(401, error_message=f"NetSapiens refused the refresh token of {user_id}",
+                                    extra_error_code="invalid_token")
+            raise_webtrit_error(500, error_message=f"NetSapiens did not refresh the token of {user_id}: "
+                                                   f"HTTP {status}", extra_error_code="external_api_issue")
+        owner = str(data.get("uid") or "")
+        if owner and owner.lower() != user_id.lower():
+            # the issuer vouched for one user and passed the tokens of another
+            logging.warning(f"Sign-in of {user_id} refused: the NetSapiens tokens are of {owner}")
+            raise_webtrit_error(401, error_message="The NetSapiens tokens are not of the signed-in user",
+                                extra_error_code="invalid_token")
+        data = dict(data, refresh_token=data.get("refresh_token") or ns_refresh, scope=str(data.get("scope") or ""))
+        uid, domain = self.split_uid(user_id)
+        try:
+            status, subscriber = backend.subscriber(domain, uid, Actor(user_id, data["access_token"], data["scope"]))
+        except UserTokenRefused:
+            raise_webtrit_error(401, error_message=f"NetSapiens refused the token of {user_id}",
+                                extra_error_code="invalid_token")
+        if status != 200:
+            raise_webtrit_error(500, error_message=f"NetSapiens did not confirm {user_id}: HTTP {status}",
+                                extra_error_code="external_api_issue")
+        if not subscriber or account_blocked(subscriber):
+            raise_webtrit_error(401, error_message=f"NetSapiens has no active user {user_id}",
+                                extra_error_code="invalid_token")
+        return self._v1_session(user_id, data)
 
     def _v1_session(self, user_id: str, ns: Optional[dict] = None) -> SessionInfo:
         """A session of an API v1 user: an access token signed by the adapter (v1 tokens are
         opaque), refreshed like the others. With `ns`, the user's own NetSapiens token data
         (password or refresh grant), the access token carries the NetSapiens token and ends
-        before it, and the refresh token carries the NetSapiens refresh token. Without it (SSO,
-        no password) the entry's service account acts for the user"""
+        before it, and the refresh token carries the NetSapiens refresh token. Without it (SSO
+        without the user's NetSapiens tokens) the entry's admin credential acts for the user"""
         if not self.access_key:
             raise_webtrit_error(500, error_message="SECRET_KEY_BASE is not set: cannot start a session")
         now = int(time.time())
@@ -1034,7 +1083,7 @@ class NetsapiensAdapter(BSSAdapter):
 
     def autoprovision_session(self, config_token: str, tenant_id: str = None) -> SessionInfo:
         """Deeplink, QR code and the web dialer widget: config_token is the SaaS-signed token"""
-        return self._session_for(self._sso_user(config_token))
+        return self._session_for(*self._sso_user(config_token))
 
     def signup(self, user_data, tenant_id: str = None):
         """The mobile app's embedded sign-in page posts the SaaS-signed token as sso_token"""
@@ -1042,7 +1091,7 @@ class NetsapiensAdapter(BSSAdapter):
         token = extra.get("sso_token") or extra.get("config_token")
         if not token:
             raise_webtrit_error(422, error_message="sso_token is missing", extra_error_code="validation_error")
-        return self._session_for(self._sso_user(token))
+        return self._session_for(*self._sso_user(token))
 
     # ------------------------------------------------------------------ token for the customer's web tabs
     def custom_method_private(self, session, user_id, method_name, data, headers={}, tenant_id=None, lang=None,
