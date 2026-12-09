@@ -393,7 +393,7 @@ class PortaSwitchAdapter(BSSAdapter):
     capabilities required by WebTrit clients.
     """
 
-    VERSION: Final[str] = "1.8.0"
+    VERSION: Final[str] = "1.8.1"
     # Served in /system-info; the apps pick the sign-in field's wording and keyboard from
     # it. An email is accepted too, looked up when no account has it as its id (WT-2212).
     OTP_LOGIN_IDENTIFIERS = ('phone_number', 'email')
