@@ -275,6 +275,23 @@ returns closed accounts too, and the list's filters are what keeps a closed acco
 being shown as a contact. Asking `get_account_list` of every office instead, as the lookup
 did before WT-2117, cost a request per office for every number.
 
+### A phonebook entry shows only an account of the user's scope (WT-2518)
+
+In the `phonebook` and `phone_directory` modes `_get_number_to_customer_accounts_map_for_numbers`
+matches each entry's number to an account, and the list then shows that account's name,
+email, extension and SIP status. It matches only an account of the user's customer, an office
+of its hierarchy or a customer of `CONTACTS_SELECTING_CUSTOMER_IDS` - the rule of the lookup
+by id (`_is_listed_contact`, WT-2427), so the list never shows what the lookup refuses; the
+listed customers count only in these two modes, in the lookup too. Without the setting each
+number goes to `get_account_info(id=...)` (through `_gather_limited`), so the customer is
+checked there, and an alias is followed to its master, a beneficiary not (WT-2209). With it
+the user's offices (`_get_group_accounts`) are read before the listed customers, and a number
+is matched to a row's main `id` or to an entry of its `alias_list` (an alias has no row of its
+own there); a listed customer that is one of the offices is skipped only when that read
+succeeded, because operators listed their own customer to get colleagues matched. Before
+WT-2518 the first leaked any account on the switch and the second left the user's own
+colleagues bare and every alias unmatched.
+
 ### Contacts of an office hierarchy cost a request per office (WT-2117)
 
 PortaBilling has no call for the accounts of a whole hierarchy: `get_account_list` filters

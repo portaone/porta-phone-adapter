@@ -289,9 +289,15 @@ class TestContactById:
         adapter = make_adapter(sessions=SELF, hierarchy={10: [10, 11]})
         assert (await lookup(adapter, "1101")).user_id.root == "1101"
 
-    async def test_a_customer_the_operator_added_is_given(self):
-        adapter = make_adapter(sessions=SELF, CONTACTS_SELECTING_CUSTOMER_IDS=["40"])
+    async def test_a_customer_the_operator_added_is_given_through_the_phonebook(self):
+        adapter = make_adapter(sessions=SELF, phonebook=["4001"], CONTACTS_SELECTING="phonebook",
+                               CONTACTS_SELECTING_CUSTOMER_IDS=["40"])
         assert (await lookup(adapter, "4001")).user_id.root == "4001"
+
+    async def test_a_customer_the_operator_added_counts_only_in_the_phonebook_modes(self):
+        # The setting is for the phonebook and phone directory; the accounts list never
+        # shows such an account, so the lookup must not either (WT-2518)
+        await assert_not_found(make_adapter(sessions=SELF, CONTACTS_SELECTING_CUSTOMER_IDS=["40"]), "4001")
 
     async def test_a_blocked_account_is_not_found(self):
         await assert_not_found(make_adapter(sessions=SELF), "1003")
