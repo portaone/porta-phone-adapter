@@ -1357,7 +1357,9 @@ class PortaSwitchAdapter(BSSAdapter):
                             phonebook_numbers.add(phone_number)
 
                     # Get account mapping only for phonebook numbers (on-demand)
-                    number_to_accounts = await self._get_number_to_customer_accounts_map_for_numbers(phonebook_numbers)
+                    number_to_accounts = await self._get_number_to_customer_accounts_map_for_numbers(
+                        phonebook_numbers, main_i_customer, all_i_customers
+                    )
 
                     for record in phonebook:
                         # Normalize phone number by removing the '+' prefix
@@ -1399,7 +1401,9 @@ class PortaSwitchAdapter(BSSAdapter):
                                 phone_directory_numbers.add(office_number)
 
                     # Get account mapping only for phone directory numbers (on-demand)
-                    number_to_accounts = await self._get_number_to_customer_accounts_map_for_numbers(phone_directory_numbers)
+                    number_to_accounts = await self._get_number_to_customer_accounts_map_for_numbers(
+                        phone_directory_numbers, main_i_customer, all_i_customers
+                    )
 
                     for directory in phone_directories:
                         directory_info = fetched_directory_infos[directory['i_ua_config_directory']]
@@ -1978,7 +1982,9 @@ class PortaSwitchAdapter(BSSAdapter):
                             r.get("phone_number", "").replace("+", "")
                             for r in phonebook_records if r.get("phone_number")
                         }
-                        num_to_acc = await self._get_number_to_customer_accounts_map_for_numbers(pb_numbers)
+                        num_to_acc = await self._get_number_to_customer_accounts_map_for_numbers(
+                            pb_numbers, main_i_customer, all_i_customers
+                        )
                         result = []
                         for record in phonebook_records:
                             pb_number = record.get("phone_number").replace("+", "")
@@ -2075,7 +2081,9 @@ class PortaSwitchAdapter(BSSAdapter):
                                 phone_directory_numbers.add(office_number)
 
                     # Get account mapping only for phone directory numbers (on-demand)
-                    number_to_accounts = await self._get_number_to_customer_accounts_map_for_numbers(phone_directory_numbers)
+                    number_to_accounts = await self._get_number_to_customer_accounts_map_for_numbers(
+                        phone_directory_numbers, main_i_customer, all_i_customers
+                    )
 
                     # Build contacts using cached directory infos — no second API call
                     for directory in phone_directories:
@@ -2186,16 +2194,18 @@ class PortaSwitchAdapter(BSSAdapter):
         if caller_customer is None or target_customer is None:
             return False
         main_i_customer, offices = await self._get_office_customer_ids(caller_customer)
+        mode = self._portaswitch_settings.CONTACTS_SELECTING
         allowed = {int(c) for c in offices}
-        allowed |= {
-            n for n in (_positive_int(c) for c in self._portaswitch_settings.CONTACTS_SELECTING_CUSTOMER_IDS) if n
-        }
+        if mode in (PortaSwitchContactsSelectingMode.PHONEBOOK, PortaSwitchContactsSelectingMode.PHONE_DIRECTORY):
+            # The listed customers widen only these modes' lists (WT-2518)
+            allowed |= {
+                n for n in (_positive_int(c) for c in self._portaswitch_settings.CONTACTS_SELECTING_CUSTOMER_IDS) if n
+            }
         if target_customer not in allowed:
             return False
 
         is_hierarchy = len(offices) > 1
         target = int(account["i_account"])
-        mode = self._portaswitch_settings.CONTACTS_SELECTING
         if mode in (PortaSwitchContactsSelectingMode.PHONEBOOK, PortaSwitchContactsSelectingMode.PHONE_DIRECTORY):
             # Listed only through an entry of the user's phonebook or phone directory
             numbers = await self._listed_entry_numbers(access_token, mode)
@@ -3641,16 +3651,38 @@ class PortaSwitchAdapter(BSSAdapter):
         if not allowed_addons.intersection(assigned_addon_names):
             raise addon_required_error()
 
-    async def _get_number_to_customer_accounts_map_for_numbers(self, target_numbers: set[str]) -> dict[str, dict]:
-        """Return a mapping of phone numbers to customer accounts, optimized for specific numbers.
-        
-        This method supports two search modes:
-        1. If CONTACTS_SELECTING_CUSTOMER_IDS is configured: searches through customer accounts in batches
-        2. If CONTACTS_SELECTING_CUSTOMER_IDS is not configured: searches each number individually using get_account_info
-        
+    async def _get_number_to_customer_accounts_map_for_numbers(
+            self, target_numbers: set[str], main_i_customer: int, all_i_customers: List[int]
+    ) -> dict[str, dict]:
+        """Map the numbers of the user's phonebook or phone directory entries to accounts.
+
+        An entry is matched only to an account of the user's customer, an office of its
+        hierarchy or a customer of CONTACTS_SELECTING_CUSTOMER_IDS - the rule of the lookup
+        by id (_is_listed_contact). The number of any other account stays a plain entry
+        (WT-2518).
+
+        1. With CONTACTS_SELECTING_CUSTOMER_IDS: the account lists of the user's offices
+           (_get_group_accounts, from the cache when it is on), then of each listed
+           customer, in batches. The user's offices used to be left out, so a colleague
+           stayed a plain entry unless the operator listed the user's own customer. An
+           alias has no row in the list (get_only_real_accounts): its number is found in
+           its master's alias_list and shows the master, as a number lookup does
+           (_account_by_number). Only the main number used to match, so an alias found
+           without the setting was lost with it. A listed customer that is one of the
+           user's offices is skipped only when the offices were read: operators listed
+           their own customer to get colleagues matched before WT-2518.
+        2. Without it: each number with get_account_info(id=...), FANOUT_LIMIT at a time,
+           which searches the whole switch, so the account's customer is checked here.
+           Without the check an entry with the number of another customer's account
+           showed that account's name, email and SIP status. An alias is followed to its
+           master, a beneficiary stays itself (WT-2209), as in 1.; the alias row was shown
+           as it was, so the user's own alias was listed as somebody else.
+
         Args:
             target_numbers: Set of phone numbers to search for
-            
+            main_i_customer: The main office of the user's hierarchy, or its customer
+            all_i_customers: The user's customer and the offices of its hierarchy
+
         Returns:
             Dictionary mapping phone numbers to account information
         """
@@ -3658,16 +3690,40 @@ class PortaSwitchAdapter(BSSAdapter):
             return {}
 
         number_to_accounts = {}
+        offices = {int(c) for c in all_i_customers}
+        listed = [
+            n for n in (_positive_int(c) for c in self._portaswitch_settings.CONTACTS_SELECTING_CUSTOMER_IDS) if n
+        ]
 
-        # Check if CONTACTS_SELECTING_CUSTOMER_IDS is configured
-        if self._portaswitch_settings.CONTACTS_SELECTING_CUSTOMER_IDS:
+        if listed:
             # Use batch search through customer accounts
             remaining_numbers = target_numbers.copy()
 
+            def match(accounts: list[dict]) -> None:
+                """Map the remaining numbers that are an account's main number or alias."""
+                for account in accounts:
+                    own_numbers = [account.get("id")]
+                    own_numbers += [alias.get("id") for alias in account.get("alias_list") or []]
+                    for number in own_numbers:
+                        number = str(number or "").replace("+", "")
+                        if number in remaining_numbers:
+                            number_to_accounts[number] = account
+                            remaining_numbers.remove(number)
+
+            read_offices: set[int] = set()
+            try:
+                for accounts in await self._get_group_accounts(main_i_customer, all_i_customers):
+                    match(accounts)
+                read_offices = offices
+            except Exception as e:
+                logging.warning(f"Error fetching accounts of the offices of customer {main_i_customer}: {e}")
+
             # Search through each customer's accounts
-            for customer_id in self._portaswitch_settings.CONTACTS_SELECTING_CUSTOMER_IDS:
+            for customer_id in listed:
                 if not remaining_numbers:
                     break  # All numbers found no need to continue
+                if customer_id in read_offices:
+                    continue  # read above
 
                 try:
                     # Get accounts for this customer in batches
@@ -3678,16 +3734,12 @@ class PortaSwitchAdapter(BSSAdapter):
                         # No total: a short page ends the walk, and the count costs a scan of
                         # every account of the installation on MySQL (WT-2117).
                         accounts = await self._admin_api.get_account_list(
-                            int(customer_id), get_total=False, limit=limit, offset=offset
+                            customer_id, get_total=False, limit=limit, offset=offset
                         )
                         page = accounts.get("account_list", []) if isinstance(accounts, dict) else []
 
                         # Process accounts in this batch
-                        for account in page:
-                            account_number = account.get("id", "")
-                            if account_number in remaining_numbers:
-                                number_to_accounts[account_number] = account
-                                remaining_numbers.remove(account_number)
+                        match(page)
 
                         # Stop if we've processed all accounts or found all target numbers
                         if not remaining_numbers or len(page) < limit:
@@ -3699,15 +3751,25 @@ class PortaSwitchAdapter(BSSAdapter):
                     logging.warning(f"Error fetching accounts for customer {customer_id}: {e}")
                     continue
         else:
-            # Use individual search for each number
-            for number in target_numbers:
+            async def lookup(number: str) -> Optional[dict]:
                 try:
-                    account_info = (await self._admin_api.get_account_info(id=number, detailed_info=1)).get("account_info")
-                    if account_info:
-                        number_to_accounts[number] = account_info
+                    account = (await self._admin_api.get_account_info(id=number, detailed_info=1)).get("account_info")
+                    if account and not _is_beneficiary(account) and account.get("i_master_account"):
+                        account = (await self._admin_api.get_account_info(
+                            i_account=account["i_master_account"], detailed_info=1
+                        )).get("account_info")
                 except Exception as e:
                     logging.debug(f"Account not found for number {number}: {e}")
-                    continue
+                    return None
+                # A beneficiary keeps its own i_customer
+                if account and _positive_int(account.get("i_customer")) in offices:
+                    return account
+                return None
+
+            numbers = list(target_numbers)
+            for number, account in zip(numbers, await _gather_limited([lookup(n) for n in numbers])):
+                if account:
+                    number_to_accounts[number] = account
 
         logging.debug(f"Found {len(number_to_accounts)} accounts out of {len(target_numbers)} target numbers")
         return number_to_accounts
