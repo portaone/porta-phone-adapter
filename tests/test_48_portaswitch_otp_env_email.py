@@ -62,8 +62,8 @@ class FakeAdminAPI:
 
 
 class FakeOTPStorage:
-    def store(self, otp_id, i_account, user_id, bss_token=None):
-        pass
+    def issue(self, i_account, user_id, bss_token=None):
+        return "otp-1"
 
 
 def adapter(env_error=None):
