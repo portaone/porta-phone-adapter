@@ -138,7 +138,7 @@ variables without a default are mandatory — the adapter does not start without
 |---|---|---|---|
 | `PORTASWITCH_ADMIN_API_URL` | yes | — | Base URL of the PortaBilling admin realm API, e.g. `https://pbx.example.com` (`/rest/…` is appended) |
 | `PORTASWITCH_ADMIN_API_LOGIN` | yes | — | Login of the PortaBilling admin user the adapter acts as |
-| `PORTASWITCH_ADMIN_API_TOKEN` | yes | — | API token of that admin user. Also the key that encrypts the admin session stored with a pending OTP |
+| `PORTASWITCH_ADMIN_API_TOKEN` | yes | — | API token of that admin user |
 | `PORTASWITCH_ACCOUNT_API_URL` | yes | — | Base URL of the PortaBilling account realm API |
 | `PORTASWITCH_SIP_SERVER_HOST` | no | `127.0.0.1` | SIP server host handed to the apps in the user's SIP settings — set it for any real deployment |
 | `PORTASWITCH_SIP_SERVER_PORT` | no | `5060` | SIP server port handed to the apps |
@@ -173,8 +173,8 @@ variables without a default are mandatory — the adapter does not start without
 | `PORTASWITCH_CALL_REFUSAL_POLICY_CACHE_TTL` | no | `300` | See [Causes of refusing a call](#causes-of-refusing-a-call-portaswitch) |
 | `PORTASWITCH_CALL_REFUSAL_CAUSES_CACHE_TTL` | no | `300` | See [Causes of refusing a call](#causes-of-refusing-a-call-portaswitch) |
 | `OTP_IGNORE_ACCOUNTS` | no | empty | Sign-in identifiers whose OTP is accepted even when PortaBilling rejects the code — test and review accounts only |
-| `OTP_STORAGE_COLLECTION` | no | unset — process memory | Firestore collection that keeps pending OTPs. Unset, they live in the process's memory, which breaks OTP sign-in when more than one instance serves requests |
-| `OTP_STORAGE_TTL_MINUTES` | no | `30` | Firestore only: the `expires_at` written on each pending OTP. Cleanup needs a Firestore TTL policy on that field |
+| `OTP_STORAGE_TTL_MINUTES` | no | `30` | How long a pending OTP can be verified |
+| `OTP_SECRET` | no | unset | Encrypts and signs the OTP id the adapter gives Core: the id carries the pending sign-in, so any instance with the same secret can verify it and nothing is stored. Changing it voids the OTPs not verified yet. Without it, pending OTPs live in the process's memory, which breaks OTP sign-in when more than one instance serves requests |
 | `JANUS_SIP_FORCE_TCP` | no | `false` | Hand the apps TCP instead of UDP as the SIP transport |
 | `ENABLE_ON_DEMAND_SESSION_MIGRATION` | no | `false` | Migrating sessions of an older adapter: a non-JWT access token answers "session upgrade needed" instead of "invalid", and a refresh token made only of digits is looked up in the hash table and, if absent, taken as an `i_account` itself; either way it is exchanged for a new session of that account without a password. Builds a table of a million hashes at start-up |
 
