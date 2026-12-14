@@ -126,8 +126,9 @@ class FakeOTPStorage:
     def __init__(self):
         self.stored = []
 
-    def store(self, otp_id, i_account, user_id, bss_token=None):
+    def issue(self, i_account, user_id, bss_token=None):
         self.stored.append((i_account, user_id))
+        return f"otp-{len(self.stored)}"
 
 
 def adapter(addons=(ALLOWED_ADDON,), allowed_addons=(ALLOWED_ADDON,), account_fields=None):
