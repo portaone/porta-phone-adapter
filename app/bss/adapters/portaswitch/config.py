@@ -394,7 +394,12 @@ class PortaSwitchSettings(BaseSettings):
 
 class OTPSettings(BaseSettings):
     IGNORE_ACCOUNTS: Union[List[str], str] = []
-    STORAGE_COLLECTION: Optional[str] = None
+    # Encrypts and signs the OTP ids, so that every adapter instance with the same
+    # secret can verify an OTP another one created. Changing it voids the OTPs not
+    # verified yet; without it pending OTPs live in the process's memory.
+    SECRET: Optional[str] = None
+    # How long a pending OTP can be verified. With SECRET only: OTPs kept in memory
+    # do not expire until the process restarts.
     STORAGE_TTL_MINUTES: int = 30
 
     @field_validator("IGNORE_ACCOUNTS", mode='before')
