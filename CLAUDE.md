@@ -401,7 +401,11 @@ Checked against the NetSapiens developer sandbox (v45). Things that are easy to 
   Everything after sign-in (SSO, a token lost on restart) uses the delegated token.
 - **The device name decides incoming calls.** NetSapiens' `<OwnDevices>` rings only
   `<user>`, `<user>` + one letter or its own suffixes (`wp`); a `…wt` device registers but
-  never rings. Hence a one-letter `device_filter`.
+  never rings. Hence a one-letter `device_filter`. The device is `<user><suffix>` exactly:
+  matching names that end with the suffix took NetSapiens' web phone `1001wp` for `p`.
+- **One registration per device.** NetSapiens sends calls, CANCEL and BYE only to the
+  latest registration of a device, so `mobile_device_filter` gives the mobile app a device
+  of its own; Core names the app type in `X-PortaPhone-App-Type` on `GET /user`.
 - **CDR direction is relative to the user.** `call-direction` is not "incoming for this
   user": the same call has 1 or 2 depending on its outcome. Direction comes from comparing
   `call-orig-user` with the user's extension; the user fields arrive as numbers.
