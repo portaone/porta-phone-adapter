@@ -197,6 +197,7 @@ class ExtendedUserInfo(UserInfo):
     """Data about the user, on whose behalf the operation is requested"""
     tenant_id: Optional[str] = None # unique ID of tenant's environment
     client_agent: Optional[str] = None # which app the user is using
+    app_type: Optional[str] = None # type of the app Core asks for (web, android, ios...)
 
 
 class OTPCreateResponse(SessionOtpCreateResponse):

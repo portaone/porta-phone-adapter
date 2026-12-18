@@ -248,7 +248,7 @@ with that domain's API key. Users are `<extension>@<domain>`.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `NETSAPIENS_CLIENTS` | yes¹ | — | JSON list, one entry per domain: `domain`, `api_server` (e.g. `https://ns-api.com`), `api_key`, `device_filter`, `default_sip_outbound_proxy`, `default_sip_port`; `client_id` / `client_secret` only for the password sign-in; `api_version` (`v2`, default, or `v1`); `service_username` / `service_password` (API v1, optional); `create_device` (`false`); `domain_suffix` (API v1 entry `*` only). An API v1 entry with `domain` `*` serves every domain ending with its `domain_suffix` |
+| `NETSAPIENS_CLIENTS` | yes¹ | — | JSON list, one entry per domain: `domain`, `api_server` (e.g. `https://ns-api.com`), `api_key`, `device_filter`, `mobile_device_filter`, `default_sip_outbound_proxy`, `default_sip_port`; `client_id` / `client_secret` only for the password sign-in; `api_version` (`v2`, default, or `v1`); `service_username` / `service_password` (API v1, optional); `create_device` (`false`); `domain_suffix` (API v1 entry `*` only). An API v1 entry with `domain` `*` serves every domain ending with its `domain_suffix` |
 | `NETSAPIENS_CLIENTS_FIRESTORE` | yes¹ | — | Firestore collection holding the same entries, instead of `NETSAPIENS_CLIENTS` |
 | `SECRET_KEY_BASE` | yes | — | Signs the refresh tokens of the sessions. Without it a session ends when its NetSapiens token expires (4 hours), and changing it signs everyone out at their next refresh |
 | `SESSIONS_REFRESH_EXPIRATION` | no | `8760` | Hours a refresh token stays valid; each refresh issues a new one |
@@ -350,13 +350,21 @@ limited to the domain is enough, with the models `device, subscriber, contact, c
 voicemail, audio, recording, phonenumber, oauth`. Write access is used only for voicemail (mark heard, delete). Limit
 the key to the adapter's addresses.
 
-**Device.** The app registers as the user's device whose name ends with `device_filter`.
-With `create_device` the adapter creates it (`<extension><device_filter>`, a random SIP
-password) when the user has none, which needs write access to devices.
+**Device.** The app registers as the user's device `<extension><device_filter>`. With
+`mobile_device_filter` set, the mobile app (Core's `X-PortaPhone-App-Type` `android`,
+`android_hms`, `ios`) registers as `<extension><mobile_device_filter>` instead, and the web
+dialer and desktop apps keep `device_filter`. Set it: NetSapiens keeps one registration per
+device and sends the calls, and the CANCEL and BYE of a call, only to the latest, so the
+mobile app and the web dialer of one user sharing a device take turns getting the calls,
+and the one that has a call may never learn it ended. Two apps of the same kind (two
+phones) still share a device, as two SNAPmobile phones share `<extension>m`.
+With `create_device` the adapter creates a missing device (a random SIP password), which
+needs write access to devices; without it the device has to exist.
 NetSapiens rings a user's devices only when the device is named `<extension>`,
 `<extension>` plus one letter (`1001a`) or one of its own suffixes (`1001wp`): a device
-named `1001wt` registers but never gets an incoming call. Use a one-letter
-`device_filter` such as `a`.
+named `1001wt` registers but never gets an incoming call. Use one letter for each, for
+example `w` for `device_filter` and `p` for `mobile_device_filter`, and none of
+NetSapiens' own (`m` is SNAPmobile's).
 
 **Numbers.** The user's main number is the first DID routed to the user in
 `/phonenumbers` (E.164), else the extension; Core finds users by it, for example for
