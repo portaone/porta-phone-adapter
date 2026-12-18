@@ -16,7 +16,7 @@ from starlette.status import HTTP_204_NO_CONTENT
 import bss.adapters
 from app_config import AppConfig
 from bss.adapters import initialize_bss_adapter
-from bss.constants import TENANT_ID_HTTP_HEADER, ACCEPT_LANGUAGE_HEADER
+from bss.constants import TENANT_ID_HTTP_HEADER, ACCEPT_LANGUAGE_HEADER, APP_TYPE_HTTP_HEADER
 from bss.types import (
     BinaryResponse,
     CallRecordingId,
@@ -527,6 +527,7 @@ async def get_system_info(
 async def get_user_info(
         auth_data: HTTPAuthorizationCredentials = Depends(security),
         x_webtrit_tenant_id: Optional[str] = Header(None, alias=TENANT_ID_HTTP_HEADER),
+        x_portaphone_app_type: Optional[str] = Header(None, alias=APP_TYPE_HTTP_HEADER),
 ) -> (
         Union[
             EndUser,
@@ -538,7 +539,8 @@ async def get_user_info(
         ]
 ):
     """
-    Get user information
+    Get user information. The SIP account may depend on the type of the app Core asks for,
+    sent as `X-PortaPhone-App-Type` (`web`, `android`, `ios`...).
     """
     global bss
     access_token = auth_data.credentials
@@ -546,7 +548,8 @@ async def get_user_info(
 
     user = await call_bss(bss.retrieve_user, session, ExtendedUserInfo(
         user_id=safely_extract_scalar_value(session.user_id),
-        tenant_id=bss.default_id_if_none(x_webtrit_tenant_id)
+        tenant_id=bss.default_id_if_none(x_webtrit_tenant_id),
+        app_type=x_portaphone_app_type
     ))
 
     return user

@@ -382,6 +382,21 @@ class TestUser:
         create = [c for c in ns.calls if c.get("action") == "create"][0]
         assert create["device"] == f"sip:1001w@{DOMAIN}" and len(create["authentication_key"]) == 16
 
+    def test_the_mobile_app_gets_a_device_of_its_own(self, monkeypatch, ns):
+        adapter = make_adapter(monkeypatch, device_filter="w", mobile_device_filter="p", create_device=True)
+        session, _ = session_of(adapter, "1001")
+        mobile = ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="android")
+        web = ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="web")
+        assert adapter.retrieve_user(session, mobile).sip.username == "1001p"
+        assert adapter.retrieve_user(session, web).sip.username == "1001w"
+        created = [c["device"] for c in ns.calls if c.get("action") == "create"]
+        assert created == [f"sip:1001p@{DOMAIN}", f"sip:1001w@{DOMAIN}"]
+
+    def test_without_the_mobile_suffix_every_app_shares_the_device(self, adapter):
+        session, _ = session_of(adapter, "1001")
+        mobile = ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="ios")
+        assert adapter.retrieve_user(session, mobile).sip.username == "1001a"
+
     def test_no_app_device_without_the_flag(self, monkeypatch, ns):
         adapter = make_adapter(monkeypatch, device_filter="w")
         session, user = session_of(adapter, "1001")

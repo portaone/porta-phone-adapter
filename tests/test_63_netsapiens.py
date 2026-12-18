@@ -794,6 +794,29 @@ class TestVoicemail:
             adapter.forward_voicemail_message(session, "vm-1.wav", f"1098@{DOMAIN}")
         assert (error.value.status_code, error.value.code) == (404, "recipient_not_found")
 
+    def test_the_mobile_app_registers_as_its_own_device(self, adapter, monkeypatch):
+        devices = DEVICES["1001"] + [
+            {"device": "1001wp", "user": "1001", "domain": DOMAIN, "device-sip-registration-password": "wp"},
+            {"device": "1001p", "user": "1001", "domain": DOMAIN,
+             "device-sip-registration-uri": f"sip:1001p@{DOMAIN}", "device-sip-registration-password": "mobile"}]
+        monkeypatch.setitem(DEVICES, "1001", devices)
+        adapter.clients[DOMAIN].mobile_device_filter = "p"
+        session = adapter.autoprovision_session(sso_token())
+        mobile = adapter.retrieve_user(session, ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="ios"))
+        web = adapter.retrieve_user(session, ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="web"))
+        assert (mobile.sip.username, mobile.sip.password) == ("1001p", "mobile")
+        assert web.sip.username == "1001a"
+
+    def test_a_suffix_is_not_matched_inside_another_device(self, adapter, monkeypatch):
+        # NetSapiens' own web phone 1001wp is not the device of the suffix "p"
+        devices = DEVICES["1001"] + [{"device": "1001wp", "user": "1001", "domain": DOMAIN}]
+        monkeypatch.setitem(DEVICES, "1001", devices)
+        adapter.clients[DOMAIN].mobile_device_filter = "p"
+        session = adapter.autoprovision_session(sso_token())
+        with pytest.raises(WebTritErrorException) as error:
+            adapter.retrieve_user(session, ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="android"))
+        assert error.value.status_code == 422
+
     def test_no_sip_password_in_the_missing_device_error(self, adapter, ns):
         adapter.clients[DOMAIN].device_filter = "z"
         session = adapter.autoprovision_session(sso_token())
