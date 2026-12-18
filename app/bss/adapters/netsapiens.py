@@ -60,20 +60,31 @@ NS_TOKEN_LEEWAY = 60
 
 # Interface to Netsapiens cloud PBX https://docs.ns-api.com/reference/
 
+# App types (Core's X-PortaPhone-App-Type) that register as the mobile device
+MOBILE_APP_TYPES = frozenset({"android", "android_hms", "ios"})
+
+
 class NetsapiensDeviceFilter:
     """Logic of finding the device entry for WebTrit in the list of devices.
 
     Mind the name: NetSapiens rings a user's devices (`<OwnDevices>` in the default answer
     rule) only when the device is named `<user>`, `<user>` plus one letter (`1001a`) or one
     of its own suffixes (`1001wp`). A device named `1001wt` registers but never gets an
-    incoming call, so the filter is normally a single letter."""
+    incoming call, so the filter is normally a single letter.
 
-    def __init__(self, pattern: str = "wt"):
+    The device is `<user><suffix>` exactly, not any name ending with the suffix: with the
+    suffix `p` that would be NetSapiens' own web phone `1001wp`."""
+
+    def __init__(self, pattern: str = "wt", user: Optional[str] = None):
         # Marker of the correct device entry in the list of devices
         self.pattern = pattern
+        self.user = user
 
     def find_device_entry(self, devices: List[Dict]) -> Optional[Dict]:
         """Find the device entry that matches the pattern"""
+        if self.user is not None:
+            name = f"{self.user}{self.pattern}".lower()
+            return next((device for device in devices if str(device.get("device", "")).lower() == name), None)
         return next((device for device in devices if device.get("device", "").endswith(self.pattern)), None)
 
 
@@ -88,6 +99,9 @@ class NetsapiensClient(BaseModel):
                         description="SIP domain (returned after the login)")
     device_filter: str = Field(default="WebTrit",
                                description="Suffix of the user's device that the app registers as")
+    mobile_device_filter: Optional[str] = Field(default=None,
+                                                description="Suffix of the device the mobile app registers "
+                                                            "as, when it is not device_filter")
     default_sip_outbound_proxy: Optional[str] = Field(default=None)
     default_sip_port: int = Field(default=5060)
     api_key: Optional[str] = Field(default=None, repr=False,
@@ -112,6 +126,14 @@ class NetsapiensClient(BaseModel):
     @property
     def has_oauth_client(self) -> bool:
         return bool(self.client_id and self.client_secret)
+
+    def device_suffix(self, app_type: Optional[str] = None) -> str:
+        """Suffix of the device an app of this type registers as. NetSapiens keeps one
+        registration per device and sends calls, CANCEL and BYE only to the latest, so the
+        mobile app and the web dialer of one user need devices of their own."""
+        if self.mobile_device_filter and app_type in MOBILE_APP_TYPES:
+            return self.mobile_device_filter
+        return self.device_filter
 
     @property
     def is_v1(self) -> bool:
@@ -326,7 +348,8 @@ class NetsapiensAPI(HTTPAPIConnectorWithLogin):
 
     DEVICE_PATH = "/ns-api/v2/domains/<domain>/users/<user_id>/devices"
 
-    def get_extension(self, user_id: str, api_key: Optional[str] = None) -> Optional[Dict]:
+    def get_extension(self, user_id: str, api_key: Optional[str] = None,
+                      suffix: Optional[str] = None) -> Optional[Dict]:
         """Get the extension info"""
 
         uid, domain = self.split_uid(user_id)
@@ -336,7 +359,10 @@ class NetsapiensAPI(HTTPAPIConnectorWithLogin):
         if not device_list:
             return None
 
-        ns_filter = NetsapiensDeviceFilter(pattern=self.get_client(user_id).device_filter)
+        if suffix is None:
+            ns_filter = NetsapiensDeviceFilter(pattern=self.get_client(user_id).device_filter)
+        else:
+            ns_filter = NetsapiensDeviceFilter(pattern=suffix, user=uid)
         if isinstance(device_list, list):
             # need to figure out which one is the right one
             correct_device = ns_filter.find_device_entry(device_list)
@@ -413,6 +439,8 @@ class NetsapiensAdapter(BSSAdapter):
             OAuth client, only for the password sign-in
         - device_filter
             suffix of the user's device the app registers as. Default: "WebTrit"
+        - mobile_device_filter
+            suffix of the device the mobile app registers as; device_filter when empty
         - api_version
             "v2" (default) or "v1", for NetSapiens systems older than v44
         - service_username, service_password
@@ -421,7 +449,7 @@ class NetsapiensAdapter(BSSAdapter):
             and its domain's users, devices and call queues; SSO sessions, which have no
             NetSapiens token of the user)
         - create_device
-            create the user's app device when it is missing. Default: false
+            create the user's app devices when they are missing. Default: false
         A domain of "*" serves every domain the credential of the entry reaches.
     NETSAPIENS_CLIENTS_FIRESTORE = "<name of the collection in Firestore>"
         Alternative method for storing the list of client, more suitable for
@@ -1109,11 +1137,13 @@ class NetsapiensAdapter(BSSAdapter):
 
     # ------------------------------------------------------------------ user and contacts
     def retrieve_user(self, session: SessionInfo, user: UserInfo) -> EndUser:
-        """Obtain user's information - most importantly, his/her SIP credentials."""
+        """Obtain user's information - most importantly, his/her SIP credentials: those of
+        the device of the app asking (`app_type`)."""
 
         _username, domain = self.split_uid(user.user_id)
         client = self._client_for(domain)
-        device = self._app_device(user.user_id, client)
+        suffix = client.device_suffix(getattr(user, "app_type", None))
+        device = self._app_device(user.user_id, client, suffix)
         if not device:
             raise WebTritErrorException(status_code=404, error_message=f"User with ID {user.user_id} not found")
 
@@ -1133,22 +1163,22 @@ class NetsapiensAdapter(BSSAdapter):
         self._apply_dids(end_user, user.user_id)
         return end_user
 
-    def _app_device(self, user_id: str, client: NetsapiensClient) -> Optional[Dict]:
+    def _app_device(self, user_id: str, client: NetsapiensClient, suffix: str) -> Optional[Dict]:
         """The user's device the app registers as; created first when the entry asks for it"""
         try:
-            device = self._find_app_device(user_id, client)
+            device = self._find_app_device(user_id, client, suffix)
         except WebTritErrorException as e:
             if e.status_code != 422 or not client.create_device:
                 raise
             device = None
         if device or not client.create_device:
             return device
-        self._create_app_device(user_id, client)
-        return self._find_app_device(user_id, client)
+        self._create_app_device(user_id, client, suffix)
+        return self._find_app_device(user_id, client, suffix)
 
-    def _find_app_device(self, user_id: str, client: NetsapiensClient) -> Optional[Dict]:
+    def _find_app_device(self, user_id: str, client: NetsapiensClient, suffix: str) -> Optional[Dict]:
         if not client.is_v1:
-            return self.api_client.get_extension(user_id, client.api_key)
+            return self.api_client.get_extension(user_id, client.api_key, suffix)
         uid, _ = self.split_uid(user_id)
         r = self._ns("GET", user_id, f"/users/{uid}/devices")
         if r.status_code != 200:
@@ -1157,16 +1187,16 @@ class NetsapiensAdapter(BSSAdapter):
         devices = r.json() or []
         if not devices:
             return None
-        device = NetsapiensDeviceFilter(pattern=client.device_filter).find_device_entry(devices)
+        device = NetsapiensDeviceFilter(pattern=suffix, user=uid).find_device_entry(devices)
         if not device:
             raise WebTritErrorException(status_code=422,
                                         error_message=f"Cannot find a proper device entry on Netsapiens side in "
                                                       f"{[d.get('device') for d in devices]}")
         return device
 
-    def _create_app_device(self, user_id: str, client: NetsapiensClient):
+    def _create_app_device(self, user_id: str, client: NetsapiensClient, suffix: str):
         uid, _ = self.split_uid(user_id)
-        name = f"{uid}{client.device_filter}"
+        name = f"{uid}{suffix}"
         r = self._ns("POST", user_id, f"/users/{uid}/devices",
                      json={"device": name, "device-sip-registration-password": random_sip_password(),
                            "synchronous": "yes"})
