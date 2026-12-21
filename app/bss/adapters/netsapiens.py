@@ -558,6 +558,9 @@ class NetsapiensAdapter(BSSAdapter):
         # user id -> (read at, the call ids of its history)
         self._user_calls: Dict[str, tuple] = {}
         self._user_calls_lock = threading.Lock()
+        # (user id, device suffix) -> the lock of its one device creation at a time
+        self._app_device_locks: Dict[tuple, threading.Lock] = {}
+        self._app_device_locks_guard = threading.Lock()
 
     @classmethod
     def name(cls) -> str:
@@ -1165,16 +1168,30 @@ class NetsapiensAdapter(BSSAdapter):
 
     def _app_device(self, user_id: str, client: NetsapiensClient, suffix: str) -> Optional[Dict]:
         """The user's device the app registers as; created first when the entry asks for it"""
-        try:
+        device = self._find_app_device_or_none(user_id, client, suffix)
+        if device or not client.create_device:
+            return device
+        # Core and the app ask for the user at the same moment at sign-in: a second create of the
+        # same device leaves NetSapiens's SIP authentication with a password other than its API's
+        with self._app_device_locks_guard:
+            lock = self._app_device_locks.setdefault((user_id, suffix), threading.Lock())
+        with lock:
+            device = self._find_app_device_or_none(user_id, client, suffix)
+            if device:
+                return device
+            self._create_app_device(user_id, client, suffix)
             device = self._find_app_device(user_id, client, suffix)
+            if device and not client.is_v1:
+                self._save_app_device_password(user_id, device)
+            return device
+
+    def _find_app_device_or_none(self, user_id: str, client: NetsapiensClient, suffix: str) -> Optional[Dict]:
+        try:
+            return self._find_app_device(user_id, client, suffix)
         except WebTritErrorException as e:
             if e.status_code != 422 or not client.create_device:
                 raise
-            device = None
-        if device or not client.create_device:
-            return device
-        self._create_app_device(user_id, client, suffix)
-        return self._find_app_device(user_id, client, suffix)
+            return None
 
     def _find_app_device(self, user_id: str, client: NetsapiensClient, suffix: str) -> Optional[Dict]:
         if not client.is_v1:
@@ -1200,10 +1217,29 @@ class NetsapiensAdapter(BSSAdapter):
         r = self._ns("POST", user_id, f"/users/{uid}/devices",
                      json={"device": name, "device-sip-registration-password": random_sip_password(),
                            "synchronous": "yes"})
+        if r.status_code == 409:
+            # created a moment ago by another instance of the adapter
+            logging.info(f"The app device {name} of {user_id} exists already")
+            return
         if r.status_code >= 400:
             raise_webtrit_error(500, error_message=f"NetSapiens did not create the device {name}: HTTP {r.status_code}",
                                 extra_error_code="external_api_issue")
         logging.info(f"Created the app device {name} of {user_id}")
+
+    def _save_app_device_password(self, user_id: str, device: Dict):
+        """Save the password of a new device once more: after two creates close together (from two
+        instances of the adapter) NetSapiens's SIP authentication may keep another password than
+        the one its API answers with, and every REGISTER gets 401 until the password is saved again"""
+        uid, _ = self.split_uid(user_id)
+        name = device.get("device") or ""
+        password = device.get("device-sip-registration-password")
+        if not name or not password:
+            return
+        r = self._ns("PUT", user_id, f"/users/{uid}/devices/{quote(name, safe='')}",
+                     json={"device-sip-registration-password": password, "synchronous": "yes"})
+        if r.status_code >= 400:
+            # the device works unless a second create came close together; the app signs in anyway
+            logging.warning(f"NetSapiens did not save the password of the device {name} again: HTTP {r.status_code}")
 
     def _domain_users(self, user_id: str) -> List[Dict]:
         """The extensions of the user's domain (v2 contacts of the user, with the domain's users)"""

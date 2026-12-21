@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import unquote
 
 _app_path = os.path.join(os.path.dirname(__file__), '..', 'app')
@@ -154,6 +155,15 @@ class FakeNetSapiens:
         self.unreachable = None
         # user -> its CDRs, for a user whose history is not CDRS
         self.cdrs_for = {}
+        # user -> its devices once a test changed them, else those of DEVICES
+        self.devices = {}
+        self.device_creates = []
+        self.device_puts = []
+        self.create_status = None
+        self.create_delay = 0
+
+    def user_devices(self, user):
+        return self.devices.setdefault(user, [dict(d) for d in DEVICES.get(user, [])])
 
     def __call__(self, method, url, timeout=None, headers=None, json=None, **kwargs):
         self.auth.append((url, (headers or {}).get("Authorization")))
@@ -183,9 +193,23 @@ class FakeNetSapiens:
                 return FakeResponse({"code": 401}, status_code=401)
             return FakeResponse({"user": claims["user"], "domain": claims["domain"], "user-scope": "Basic User"})
         if path.endswith("/devices") and "/users/" in path:
+            user = path.split("/users/")[1].split("/")[0]
+            if method == "POST":
+                self.device_creates.append(dict(json))
+                time.sleep(self.create_delay)
+                if self.create_status:
+                    return FakeResponse({"code": self.create_status}, status_code=self.create_status)
+                self.user_devices(user).append(
+                    {"device": json["device"], "user": user, "domain": DOMAIN,
+                     "device-sip-registration-uri": f"sip:{json['device']}@{DOMAIN}",
+                     "device-sip-registration-password": json["device-sip-registration-password"]})
+                return FakeResponse({"code": 202}, status_code=202)
             if self.devices_status != 200:
                 return FakeResponse({"code": self.devices_status}, status_code=self.devices_status)
-            return FakeResponse(DEVICES.get(path.split("/users/")[1].split("/")[0], []))
+            return FakeResponse(self.devices.get(user, DEVICES.get(user, [])))
+        if method == "PUT" and "/devices/" in path and "/users/" in path:
+            self.device_puts.append((unquote(path.rsplit("/", 1)[-1]), dict(json)))
+            return FakeResponse({"code": 202}, status_code=202)
         if path.endswith("/contacts"):
             return FakeResponse(CONTACTS)
         if path == f"/domains/{DOMAIN}/devices":
@@ -261,9 +285,9 @@ def ns(monkeypatch):
     return fake
 
 
-def make_adapter(monkeypatch, oauth=False, sso=True, secret_key_base=SECRET_KEY_BASE):
+def make_adapter(monkeypatch, oauth=False, sso=True, secret_key_base=SECRET_KEY_BASE, **extra):
     client = {"domain": DOMAIN, "api_server": "https://ns.example", "api_key": "domain-key",
-              "device_filter": "a", "default_sip_outbound_proxy": "core.ns.example"}
+              "device_filter": "a", "default_sip_outbound_proxy": "core.ns.example", **extra}
     if oauth:
         client.update(client_id="cid", client_secret="csecret")
     monkeypatch.setenv("NETSAPIENS_CLIENTS", json.dumps([client]))
@@ -527,6 +551,52 @@ class TestUser:
         adapter.retrieve_calls(session, UserInfo(user_id=f"1001@{DOMAIN}"))
         adapter.retrieve_contacts(session, UserInfo(user_id=f"1001@{DOMAIN}"))
         assert len(ns.jwt_requests) == 1
+
+
+    def test_parallel_requests_create_the_app_device_once(self, monkeypatch, ns):
+        # at sign-in Core and the app ask for the user at the same moment
+        adapter = make_adapter(monkeypatch, mobile_device_filter="p", create_device=True)
+        session = adapter.autoprovision_session(sso_token())
+        ns.create_delay = 0.05
+        mobile = ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="android")
+        with ThreadPoolExecutor(3) as pool:
+            users = list(pool.map(lambda _: adapter.retrieve_user(session, mobile), range(3)))
+        assert [c["device"] for c in ns.device_creates] == ["1001p"]
+        assert {u.sip.username for u in users} == {"1001p"}
+        assert {u.sip.password for u in users} == {ns.device_creates[0]["device-sip-registration-password"]}
+
+    def test_the_password_of_a_new_device_is_saved_again(self, monkeypatch, ns):
+        adapter = make_adapter(monkeypatch, mobile_device_filter="p", create_device=True)
+        session = adapter.autoprovision_session(sso_token())
+        mobile = ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="ios")
+        user = adapter.retrieve_user(session, mobile)
+        assert ns.device_puts == [("1001p", {"device-sip-registration-password": user.sip.password,
+                                             "synchronous": "yes"})]
+        # an existing device is left as it is
+        adapter.retrieve_user(session, mobile)
+        assert len(ns.device_creates) == 1 and len(ns.device_puts) == 1
+
+    def test_a_device_another_adapter_just_created_is_used(self, monkeypatch, ns):
+        adapter = make_adapter(monkeypatch, mobile_device_filter="p", create_device=True)
+        session = adapter.autoprovision_session(sso_token())
+        ns.create_status = 409
+        ns.user_devices("1001").append({"device": "1001p", "user": "1001", "domain": DOMAIN,
+                                        "device-sip-registration-uri": f"sip:1001p@{DOMAIN}",
+                                        "device-sip-registration-password": "made-elsewhere"})
+        real_find = adapter._find_app_device
+        reads = []
+
+        def find_late(*args):
+            # the first two reads (before and under the lock) come before the other create
+            reads.append(1)
+            if len(reads) <= 2:
+                return None
+            return real_find(*args)
+
+        monkeypatch.setattr(adapter, "_find_app_device", find_late)
+        user = adapter.retrieve_user(session, ExtendedUserInfo(user_id=f"1001@{DOMAIN}", app_type="android"))
+        assert user.sip.username == "1001p" and user.sip.password == "made-elsewhere"
+        assert len(ns.device_creates) == 1
 
 
 class TestContacts:
