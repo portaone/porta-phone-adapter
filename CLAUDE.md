@@ -423,6 +423,12 @@ Checked against the NetSapiens developer sandbox (v45). Things that are easy to 
 - **One registration per device.** NetSapiens sends calls, CANCEL and BYE only to the
   latest registration of a device, so `mobile_device_filter` gives the mobile app a device
   of its own; Core names the app type in `X-PortaPhone-App-Type` on `GET /user`.
+- **The app's device is created once.** At sign-in Core and the app ask for the user at the
+  same moment, and two creates of the same device close together leave NetSapiens' SIP
+  authentication with another password than its API answers: every REGISTER gets 401. So
+  `_app_device` creates under a per-(user, suffix) lock and looks again inside it, takes a
+  409 as "another replica created it", and saves the password of a new device once more
+  (a PUT of the same value), which brings the SIP side back in line.
 - **CDR direction is relative to the user.** `call-direction` is not "incoming for this
   user": the same call has 1 or 2 depending on its outcome. Direction comes from comparing
   `call-orig-user` with the user's extension; the user fields arrive as numbers.
