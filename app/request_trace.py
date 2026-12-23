@@ -264,7 +264,7 @@ class RouteWithLogging(APIRoute):
     HEADER_LIST = [ element.strip().lower() for element in
                         os.environ.get("LOG_HEADERS", "X-WebTrit-Tenant-ID").split(",") ]
     LOG_ALL_HEADERS = os.environ.get("LOG_HEADERS_FULL", "False").lower() == "true"
-    SENSETIVE_HEADERS = [ 'authorization' ]
+    SENSETIVE_HEADERS = [ 'authorization', 'x-webtrit-call-events-key' ]
     FULLY_LOG_SENSETIVE_HEADERS = os.environ.get("LOG_HEADERS_SENSETIVE", "False").lower() == "true"
     def add_headers_to_log(self, request: Request):
         def obfuscate_string(s: str) -> str:

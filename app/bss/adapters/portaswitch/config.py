@@ -163,6 +163,10 @@ class PortaSwitchSettings(BaseSettings):
     # reads nothing: the deployment names the field only where the CRM integration is on,
     # so an installation without it pays no extra request to the switch.
     CRM_HOST_CUSTOM_FIELD: str = ""
+    # The key Core presents to read the call events of a company's calls to hunt groups
+    # (GET /api/v1/crm/call-events/..., WT-2352). Blank, the default, turns those endpoints
+    # off: they answer 404 and the adapter opens no web socket to PortaBilling.
+    CRM_EVENTS_SECRET: str = ""
     # Seconds to reuse the two reads behind the causes of refusing an outgoing call
     # (GET /user/call-refusal-causes): which Voice calls service policy an account has,
     # and which SIP response code of a policy stands for which cause. A change made in

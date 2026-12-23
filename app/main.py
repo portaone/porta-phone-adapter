@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional, Union, List
 
 from fastapi import FastAPI, APIRouter, Depends, Response, Request, Header, Body, Query
@@ -1632,6 +1634,68 @@ async def create_user_event(
     await call_bss(bss.create_user_event, user, body.timestamp, body.group, body.type, body.data)
 
     return Response(status_code=HTTP_204_NO_CONTENT, headers={'content-type': 'application/json'})
+
+
+CALL_EVENTS_KEY_HEADER = "X-WebTrit-Call-Events-Key"
+CALL_EVENTS_STREAM_PATH = "/api/v1/crm/call-events/stream"
+
+
+def check_call_events_key(key: Optional[str]) -> None:
+    """Admit Core to the call events endpoints (WT-2352): 404 while the adapter has none."""
+    secret = bss.call_events_secret()
+    if not secret:
+        raise_webtrit_error(404, "Call events are not available")
+    if not key or not hmac.compare_digest(key.encode(), secret.encode()):
+        raise_webtrit_error(401, "Invalid call events key")
+
+
+@router.get('/crm/call-events/scope', include_in_schema=False)
+async def get_call_events_scope(
+        user_id: str = Query(...),
+        x_webtrit_call_events_key: Optional[str] = Header(None, alias=CALL_EVENTS_KEY_HEADER),
+) -> dict:
+    """The company whose call events cover the user's calls."""
+    check_call_events_key(x_webtrit_call_events_key)
+    return {"company": await call_bss(bss.call_events_company, user_id)}
+
+
+@router.get('/crm/call-events/xdrs', include_in_schema=False)
+async def get_call_events_xdrs(
+        company: str = Query(...),
+        call_id: List[str] = Query(...),
+        since: datetime = Query(...),
+        x_webtrit_call_events_key: Optional[str] = Header(None, alias=CALL_EVENTS_KEY_HEADER),
+) -> dict:
+    """The billed legs of a customer call, for a call whose events Core missed."""
+    check_call_events_key(x_webtrit_call_events_key)
+    # Each Call-ID is a PortaBilling request: a customer call has a few, kept for two days.
+    since_utc = since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+    if len(call_id) > 4 or since_utc < datetime.now(timezone.utc) - timedelta(days=2):
+        raise_webtrit_error(422, "Too many Call-IDs or too old a call")
+    return await call_bss(bss.call_events_xdrs, company, call_id, since)
+
+
+# Straight on the app, not on `router`: RouteWithLogging reads a whole response before
+# passing it on, and a stream never ends. Not through call_bss either - only subscribing
+# is bounded, by the adapter.
+@app.get(CALL_EVENTS_STREAM_PATH, include_in_schema=False)
+async def get_call_events_stream(
+        company: str = Query(...),
+        x_webtrit_call_events_key: Optional[str] = Header(None, alias=CALL_EVENTS_KEY_HEADER),
+) -> StreamingResponse:
+    """The company's call events as NDJSON: `subscribed`, then `event` and `ping` lines."""
+    check_call_events_key(x_webtrit_call_events_key)
+    events = await bss.open_call_events(company)
+    # Started here: a generator dropped before its first step never runs its cleanup, and the
+    # stream would keep its PortaBilling socket open.
+    first = await events.__anext__()
+
+    async def lines():
+        yield json.dumps(first, separators=(",", ":")) + "\n"
+        async for event in events:
+            yield json.dumps(event, separators=(",", ":")) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
 
 
 app.include_router(router, prefix="/api/v1")
