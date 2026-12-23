@@ -297,6 +297,23 @@ class AdminAPI(MediaResponseMixin, AsyncHTTPAPIConnectorWithLogin):
             params={"i_customer": i_customer},
         )
 
+    async def get_customer_xdrs(self, i_customer: int, call_id: str, from_date: str, to_date: str) -> dict:
+        """The xDRs of one SIP call of a customer: its connected legs only (WT-2352).
+
+        Parameters:
+            i_customer (int): The customer (or the main office) whose xDRs are read.
+            call_id (str): The SIP Call-ID of the legs.
+            from_date, to_date (str): The time range, naive UTC "%Y-%m-%d %H:%M:%S".
+
+        Returns:
+            dict: The API method execution result containing xdr_list.
+        """
+        return await self._send_request(
+            module="Customer",
+            method="get_customer_xdrs",
+            params={"i_customer": i_customer, "call_id": call_id, "from_date": from_date, "to_date": to_date},
+        )
+
     async def get_sip_calls_list(self, i_customer: int) -> dict:
         """Returns the calls in progress for a customer, including call queue state.
 

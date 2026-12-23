@@ -1,7 +1,7 @@
 import logging
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import List, Dict, Optional, Callable, Iterator, Tuple
+from typing import AsyncIterator, List, Dict, Optional, Callable, Iterator, Tuple
 
 from pydantic import BaseModel
 
@@ -238,6 +238,24 @@ class BSSAdapter(SessionManagement, OTPHandler,
         application shuts down, before its shared HTTP clients are closed, so that
         nothing is left mid-request on a closed client. Nothing to stop by default."""
         return None
+
+    def call_events_secret(self) -> Optional[str]:
+        """The key Core presents for the call events endpoints (WT-2352); None when this
+        adapter has no call events, and the endpoints then answer 404."""
+        return None
+
+    async def call_events_company(self, user_id: str) -> str:
+        """The key of the company whose call events cover `user_id`'s calls."""
+        raise NotImplementedError("Override this method in your sub-class")
+
+    async def open_call_events(self, company: str) -> AsyncIterator[dict]:
+        """The company's call events: `subscribed` first, then `event` and `ping` lines."""
+        raise NotImplementedError("Override this method in your sub-class")
+
+    async def call_events_xdrs(self, company: str, call_ids: List[str], since: datetime) -> dict:
+        """The billed legs of a customer call (`legs`), the company's hunt groups (`groups`) and whom
+        they ring (`members`)."""
+        raise NotImplementedError("Override this method in your sub-class")
 
     # virtual methods - override them in your subclass
     # these two are class methods, so they can be called without

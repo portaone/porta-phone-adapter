@@ -106,6 +106,7 @@ def make_adapter(ttl, api, **settings):
     adapter = object.__new__(PortaSwitchAdapter)
     adapter._portaswitch_settings = PortaSwitchSettings(CONTACTS_CACHE_TTL=ttl, **settings)
     adapter._init_contacts_cache_state()
+    adapter._init_call_events_state()
     adapter._admin_api = api
     return adapter
 

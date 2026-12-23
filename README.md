@@ -170,6 +170,7 @@ variables without a default are mandatory — the adapter does not start without
 | `PORTASWITCH_DEFAULT_ACCOUNT_MAX_DEVICE_SWITCHES` | no | unset — no limit | See [Device and session limits](#device-and-session-limits-portaswitch) |
 | `PORTASWITCH_DEVICE_LIMITS_CACHE_TTL` | no | `60` | See [Device and session limits](#device-and-session-limits-portaswitch) |
 | `PORTASWITCH_CRM_HOST_CUSTOM_FIELD` | no | empty — not read | See [CRM of the company](#crm-of-the-company-portaswitch) |
+| `PORTASWITCH_CRM_EVENTS_SECRET` | no | empty — off | See [Call events for CRM call logging](#call-events-for-crm-call-logging-wt-2352) |
 | `PORTASWITCH_CALL_REFUSAL_POLICY_CACHE_TTL` | no | `300` | See [Causes of refusing a call](#causes-of-refusing-a-call-portaswitch) |
 | `PORTASWITCH_CALL_REFUSAL_CAUSES_CACHE_TTL` | no | `300` | See [Causes of refusing a call](#causes-of-refusing-a-call-portaswitch) |
 | `OTP_IGNORE_ACCOUNTS` | no | empty | Sign-in identifiers whose OTP is accepted even when PortaBilling rejects the code — test and review accounts only |
@@ -711,6 +712,44 @@ The answer is reused for 5 minutes per company, so an address changed in PortaBi
 reaches Core within that time. A read is given 5 seconds, so a switch that does not answer
 costs the CRM address and not the whole user info. A failed read is logged as a warning, serves
 the last answer for the company, however old, and is not tried again for 30 seconds.
+
+### Call events for CRM call logging (WT-2352)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORTASWITCH_CRM_EVENTS_SECRET` | empty — off | The key Core sends in `X-WebTrit-Call-Events-Key`. Empty, the routes below answer 404 and no web socket is opened. The Add-on Mart deployment generates it and gives the same value to Core |
+
+A call to a hunt group or a call queue rings several agents, and each agent's dialer used to
+log it as missed. Core decides which agent's record to keep from PortaBilling's call state
+events, or from its xDRs for a call whose events Core missed, read through these routes:
+
+- `GET /api/v1/crm/call-events/scope?user_id=<i_account>` → `{"company": "main_office:<id>"}`,
+  or `"customer:<id>"` outside an office hierarchy. Read from the switch on every call, with
+  no fallback: a wrong answer would split a company between two subscriptions.
+- `GET /api/v1/crm/call-events/stream?company=<company>` → NDJSON: one `subscribed` line,
+  then an `event` line per change of a leg of a call that rang a hunt group, and a `ping`
+  every 15 s. 503 when PortaBilling refuses the subscription, 422 for an unknown company.
+- `GET /api/v1/crm/call-events/xdrs?company=<company>&call_id=<id>&...&since=<time>` →
+  `{"legs": [...], "groups": [...], "members": {...}}`: the billed legs of a call whose events
+  Core missed (its stream was down), each with `call_id`, the `account_id` that took it, the
+  `callee` number, whether a person took it (`answered`) and `connected_at`; the ids of the
+  company's hunt groups; per group, the accounts it rings and whether a call queue is attached
+  (`queue`). Read with `Customer.get_customer_xdrs` and `Customer.get_huntgroup_list`. 422 for
+  more than 4 Call-IDs, a call older than 2 days or an unknown company.
+
+The events come over PortaBilling's web socket (`wss://<admin API host>/ws`, the transport of
+its own web interface), logged in with `PORTASWITCH_ADMIN_API_LOGIN` /
+`PORTASWITCH_ADMIN_API_TOKEN` and subscribed with `CallControl.enable_api_notifications` - for
+the main office in a hierarchy, since a branch is refused by its own `i_customer`. The admin
+user needs access to Call Control, and to the customers' xDRs and hunt groups for the
+fallback: refused those, the route answers 500, and Core holds the calls of a gap for an hour
+before each agent writes their own. One socket per company per process serves every stream
+open on it; with disaster-recovery failover it goes to the active site. When the socket
+closes, every stream on it ends and Core reconnects.
+
+A stream ends only when Core or the socket closes it, so the server stops with
+`--timeout-graceful-shutdown` (`REQUEST_DEADLINE` + 5 s, in `start-web-server.sh`): uvicorn
+cancels what is still open once every ordinary request is past its deadline.
 
 ## Causes of refusing a call (PortaSwitch)
 

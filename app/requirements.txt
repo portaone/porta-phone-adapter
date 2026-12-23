@@ -6,6 +6,8 @@ pydantic-settings==2.*
 requests==2.34.*
 # async HTTP client for the PortaSwitch adapter (WT-1720); other adapters still use requests
 httpx==0.27.*
+# PortaBilling's call state notifications for CRM call logging (WT-2352)
+websockets==15.*
 starlette==1.10.*
 uvicorn==0.32.*
 orjson==3.*
