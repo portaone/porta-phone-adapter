@@ -51,6 +51,7 @@ from localization import get_translation_func
 from report_error import WebTritErrorException
 from request_trace import sanitize_data
 from .api import AccountAPI, AdminAPI
+from .call_events import CallEventsHub, CallEventsUnavailable, company_customer, company_key, xdr_leg
 from .config import Settings
 from .failover import SiteState
 from .exceptions import (
@@ -520,6 +521,7 @@ class PortaSwitchAdapter(BSSAdapter):
         self._sip_server = SipServer(
             host=self._portaswitch_settings.SIP_SERVER_HOST, port=self._portaswitch_settings.SIP_SERVER_PORT
         )
+        self._init_call_events_state(site_state)
 
         self._init_call_queue_state()
         self._init_contacts_cache_state()
@@ -4168,12 +4170,102 @@ class PortaSwitchAdapter(BSSAdapter):
         itself needs nothing, it ends with the process.
         """
         self._contacts_cache_stopped = True
+        await self._call_events.shutdown()
         tasks = [*self._contacts_group_warm_tasks.values(), *self._accounts_refresh_tasks.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._contacts_group_warm_tasks.clear()
         self._accounts_refresh_tasks.clear()
+
+    def _init_call_events_state(self, site_state=None) -> None:
+        """The company feeds of call state events (WT-2352); a socket opens on the first stream."""
+        self._site_state = site_state
+        self._call_events = CallEventsHub(self._call_events_target, self._call_events_credentials)
+
+    def call_events_secret(self) -> Optional[str]:
+        return (self._portaswitch_settings.CRM_EVENTS_SECRET or "").strip() or None
+
+    async def call_events_company(self, user_id: str) -> str:
+        """The feed key of the account's company (WT-2352).
+
+        Read straight from the switch with no fallback: unlike the contacts list, which may
+        settle for the account's own customer when the hierarchy cannot be read, a wrong
+        key here would subscribe a branch office by itself - which PortaBilling refuses -
+        and split one company's calls between two feeds.
+        """
+        account_info = (await self._admin_api.get_account_info(i_account=int(user_id))).get("account_info") or {}
+        if account_info.get("i_customer") is None:
+            raise WebTritErrorException(404, f"Account {user_id} not found", code="user_not_found")
+        i_customer = int(account_info["i_customer"])
+        return company_key(i_customer, await self._read_main_office(i_customer))
+
+    async def open_call_events(self, company: str) -> AsyncIterator[dict]:
+        try:
+            return await self._call_events.open(company)
+        except ValueError as error:
+            raise WebTritErrorException(422, str(error), code="validation_error")
+        except CallEventsUnavailable as error:
+            raise WebTritErrorException(503, f"Call events of {company} are not available: {error}")
+
+    async def call_events_xdrs(self, company: str, call_ids: List[str], since: datetime) -> dict:
+        """The billed legs of a customer call, and the company's hunt groups (WT-2352).
+
+        Core's fallback for a call whose events it missed. Only connected legs have xDRs, so an
+        agent who just rang has none; the caller's leg has one only once the whole call is over.
+        A main office's xDRs are read through the main office, like its events.
+        """
+        try:
+            i_customer = company_customer(company)
+        except ValueError as error:
+            raise WebTritErrorException(422, str(error), code="validation_error")
+
+        # A day either side: the Call-IDs keep the query narrow, and a time zone PortaBilling might
+        # read the range in cannot leave out a call that just ended.
+        since = since.astimezone(UTC).replace(tzinfo=None) if since.tzinfo else since
+        from_date = (since - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        to_date = (datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+
+        results = await asyncio.gather(
+            *(self._admin_api.get_customer_xdrs(i_customer, call_id, from_date, to_date) for call_id in call_ids)
+        )
+        legs = [
+            xdr_leg(call_id, xdr) for call_id, result in zip(call_ids, results) for xdr in result.get("xdr_list") or []
+        ]
+
+        listed = await self._read_huntgroups(i_customer)
+        groups = [group for group in listed if group.get("id")]
+        return {
+            "legs": legs,
+            "groups": sorted({str(group["id"]) for group in groups}),
+            # Whom each group rings, so Core can tell a queue nobody answered: its own leg to the
+            # group is billed only once an agent takes the call.
+            "members": {
+                str(group["id"]): {
+                    "queue": Serializer.is_call_queue(group),
+                    "accounts": [
+                        str(member["account_id"])
+                        for member in group.get("assigned_extensions") or []
+                        if member.get("account_id")
+                    ],
+                }
+                for group in groups
+            },
+        }
+
+    def _call_events_target(self) -> tuple[str, bool]:
+        """The admin API URL of the active site and whether to verify its certificate."""
+        settings = self._portaswitch_settings
+        url = settings.ADMIN_API_URL
+        if self._site_state is not None and settings.ADMIN_API_URL_STANDBY:
+            url = self._site_state.next_targets(url, settings.ADMIN_API_URL_STANDBY)[0]
+        if url == settings.ADMIN_API_URL or settings.VERIFY_HTTPS_STANDBY is None:
+            return url, bool(settings.VERIFY_HTTPS)
+        return url, bool(settings.VERIFY_HTTPS_STANDBY)
+
+    def _call_events_credentials(self) -> dict:
+        settings = self._portaswitch_settings
+        return {"login": settings.ADMIN_API_LOGIN, "token": settings.ADMIN_API_TOKEN}
 
     def _forget_refresh_task(self, group: int, finished: asyncio.Task) -> None:
         """Drop a finished refresh task of `group`, see _forget_task."""

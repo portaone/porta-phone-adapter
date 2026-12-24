@@ -104,6 +104,9 @@ def instrument_app(app: FastAPI) -> None:
     the resolved path, and status codes are grouped into 2xx/3xx/4xx/5xx.
     """
     Instrumentator(
+        # A call events stream lasts for hours: as a request in progress and as a latency
+        # it would only skew both (WT-2352).
+        excluded_handlers=["/api/v1/crm/call-events/stream"],
         should_group_status_codes=True,
         should_instrument_requests_inprogress=True,
         inprogress_labels=True,
