@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "9784b212_678c13ce",
+        "filename": "app/bss/adapters/portaswitch/adapter.py",
+        "patchSetId": 1
+      },
+      "lineNbr": 4236,
+      "author": {
+        "id": 690
+      },
+      "writtenOn": "2026-12-24T14:16:47Z",
+      "side": 1,
+      "message": "The hunt group list is read without paging here. `_read_huntgroups()` in this class reads it page by page, because PortaBilling caps list methods on its side.\n\nIf a group is missing from `groups`, then after a stream gap Core may not recognise a call to a hunt group without a queue, and write an extra missed call.\n\nSuggested fix:\n\n    listed \u003d await self._read_huntgroups(i_customer)",
+      "revId": "783d560ad517c01324f7470af817c185be0a56ae",
+      "serverId": "b3d83be1-eb64-49fe-9bf1-b81a817d2fd2"
+    }
+  ]
+}
